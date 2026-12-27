@@ -98,6 +98,8 @@ jobs:
       - name: Build and upload macOS bundles to the draft
         uses: tauri-apps/tauri-action@v0
         env:
+          # Ship portable Whisper kernels instead of tuning for the build machine.
+          GGML_NATIVE: "OFF"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_V2 }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_V2 }}

@@ -26,6 +26,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -46,3 +49,20 @@ jobs:
 
       - name: Cargo check
         run: cargo check
+
+      # cargo check alone misses Tauri's deployment target and native linking.
+      - name: Check macOS release builds when packaging changes
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        working-directory: .
+        env:
+          GGML_NATIVE: "OFF"
+        run: |
+          if git diff --quiet HEAD^ HEAD -- .github/workflows/{rust-check,release}.yml \
+            src-tauri/{tauri.conf.json,tauri.macos.conf.json,Info.plist,build.rs}; then
+            exit 0
+          fi
+          plutil -lint src-tauri/Info.plist
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            npm run tauri -- build --target "$target" --no-bundle
+          done
