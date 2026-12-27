@@ -12,7 +12,7 @@ const PUBLIC_KEY: &str = include_str!(concat!(
     "/updater/publickey.pem"
 ));
 const DEFAULT_UPDATER_ENDPOINT: &str =
-    "https://github.com/Gelo777/ai-interview/releases/latest/download/latest.json";
+    "https://github.com/LeonovCare/ai-interview/releases/latest/download/latest-v2.json";
 
 fn updater_endpoint() -> Option<&'static str> {
     option_env!("TAURI_UPDATER_ENDPOINT")
@@ -81,7 +81,7 @@ pub async fn check_app_update(
 
     let update = app
         .updater_builder()
-        .pubkey(PUBLIC_KEY)
+        .pubkey(PUBLIC_KEY.trim())
         .endpoints(vec![endpoint.parse().map_err(|error| {
             format!("Некорректный URL канала обновлений: {error}")
         })?])

@@ -12,6 +12,8 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.actor == vars.PRODUCTION_OPERATOR && github.triggering_actor == vars.PRODUCTION_OPERATOR
     environment: production
     runs-on: windows-latest
+    outputs:
+      release_id: ${{ steps.bundle.outputs.releaseId }}
     permissions:
       contents: write
 
@@ -34,16 +36,17 @@ jobs:
         run: npm ci
 
       - name: Build and upload Windows bundles to the draft
+        id: bundle
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          TAURI_UPDATER_ENDPOINT: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_V2 }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_V2 }}
+          TAURI_UPDATER_ENDPOINT: https://github.com/${{ github.repository }}/releases/latest/download/latest-v2.json
         with:
           tagName: v__VERSION__
           releaseName: AI Interview v__VERSION__
-          releaseBody: Automatically published AI Interview release.
+          releaseBody: Users of 0.1.23 and earlier must install a current release manually once to trust the new update signing key.
           releaseCommitish: ${{ github.sha }}
           releaseDraft: true
           prerelease: false
@@ -96,16 +99,34 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          TAURI_UPDATER_ENDPOINT: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_V2 }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_V2 }}
+          TAURI_UPDATER_ENDPOINT: https://github.com/${{ github.repository }}/releases/latest/download/latest-v2.json
         with:
           args: --target ${{ matrix.target }}
           tagName: v__VERSION__
           releaseName: AI Interview v__VERSION__
-          releaseBody: Automatically published AI Interview release.
+          releaseBody: Users of 0.1.23 and earlier must install a current release manually once to trust the new update signing key.
           releaseCommitish: ${{ github.sha }}
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
+
+  stage-updater:
+    needs: [release-windows, release-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Separate signed updates for the new and legacy keys
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.release-windows.outputs.release_id }}
+        run: node scripts/stage-updater.mjs
