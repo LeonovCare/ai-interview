@@ -5,7 +5,10 @@ import { useSessionStore } from "@/stores/session";
 import { useSettingsStore } from "@/stores/settings";
 import { useLicenseStore } from "@/stores/license";
 import { requestProxyHint } from "@/lib/proxy";
+import { probeAudioDevices } from "@/lib/tauri";
 
+const capture = vi.hoisted(() => ({ empty: false, quiet: false, count: 0 }));
+vi.mock("@/lib/imageCrop", () => ({ blobToBase64Png: async () => "iVBORw==" }));
 vi.mock("@/hooks/useGlobalShortcuts", () => ({ useGlobalShortcuts: vi.fn() }));
 vi.mock("@/lib/diagnostics", () => ({ logInfo: vi.fn(), logWarn: vi.fn(), logError: vi.fn() }));
 vi.mock("@/lib/proxy", async (importOriginal) => ({
@@ -22,10 +25,16 @@ vi.mock("@/lib/tauri", () => {
     getDeviceIdentity: async () => ({ name: "Test", fingerprint: "test" }),
     captureServerSttChunk: async () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
-      return { microphone: track, system_audio: track };
+      capture.count++;
+      const empty = { ...track, available: false, rms: 0, peak_abs: 0, wav_base64: null };
+      return {
+        microphone: capture.empty || capture.quiet ? empty : track,
+        system_audio: capture.empty ? empty : track,
+      };
     },
     captureScreenPngBase64: async () => "AA==",
-    probeAudioDevices: vi.fn(),
+    ocrImage: async () => "example code",
+    probeAudioDevices: vi.fn(async () => ({})),
   };
 });
 
@@ -60,6 +69,7 @@ const question = () => screen.getByRole("textbox", { name: "Вопрос" });
 describe("interview hint lifecycle", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    Object.assign(capture, { empty: false, quiet: false, count: 0 });
     vi.stubGlobal("WebSocket", TestSocket);
     Element.prototype.scrollIntoView = vi.fn();
     useSettingsStore.setState({ apiKey: "test", appLanguage: "ru", audioHintWindowSeconds: 10 });
@@ -131,6 +141,32 @@ describe("interview hint lifecycle", () => {
     expect(screen.getByText("recorded answer")).toBeVisible();
   });
 
+  it("keeps the devices stable while recording and sends buffered audio even if the last chunk is empty", async () => {
+    capture.quiet = true;
+    fireEvent.click(voiceButton());
+    const first = capture.count;
+    await waitFor(() => expect(capture.count).toBeGreaterThan(first + 5));
+    expect(probeAudioDevices).not.toHaveBeenCalled();
+    capture.empty = true;
+    const socket = TestSocket.current;
+    socket.send.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Остановить и отправить вопрос" }));
+    await waitFor(() => expect(session().audioHintsUsed).toBe(1));
+    expect(socket.send).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('"hint.audio"'));
+    act(() => socket.emit({ type: "hint", output: "buffered answer" }));
+    expect(session().isLlmLoading).toBe(false);
+  });
+
+  it("releases an entirely empty recording without submitting older audio", async () => {
+    capture.empty = true;
+    fireEvent.click(voiceButton());
+    fireEvent.click(screen.getByRole("button", { name: "Остановить и отправить вопрос" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Запись пуста");
+    expect(session().isLlmLoading).toBe(false);
+    expect(session().audioHintsUsed).toBe(0);
+    expect(session().llmRequestCount).toBe(0);
+  });
+
   it("discards a queued recording when the connection closes before the last chunk", () => {
     fireEvent.click(tailButton());
     act(() => TestSocket.current.emit({ type: "hint", output: "previous answer" }));
@@ -182,6 +218,24 @@ describe("interview hint lifecycle", () => {
     expect(session().isLlmLoading).toBe(false);
     expect(session().llmLatencies).toHaveLength(0);
     expect(session().llmResponses).toHaveLength(0);
+  });
+
+  it("restores an attached image with a failed question and includes it in the retry", async () => {
+    vi.mocked(requestProxyHint).mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce({
+      hintId: "4", taskType: "TEXT", question: "debug", output: "retry answer",
+    });
+    fireEvent.paste(question(), { clipboardData: { items: [
+      { kind: "file", type: "image/png", getAsFile: () => new Blob(["image"]) },
+    ] } });
+    await screen.findByAltText("Изображение из буфера обмена");
+    fireEvent.change(question(), { target: { value: "debug" } });
+    fireEvent.keyDown(question(), { key: "Enter" });
+    await screen.findByRole("alert");
+    expect(question()).toHaveValue("debug");
+    expect(screen.getByAltText("Изображение из буфера обмена")).toBeVisible();
+    fireEvent.keyDown(question(), { key: "Enter" });
+    expect(await screen.findByText("retry answer")).toBeVisible();
+    expect(requestProxyHint).toHaveBeenLastCalledWith(expect.objectContaining({ imageBase64Png: "iVBORw==" }));
   });
 
   it("restores a failed text request without overwriting a newer draft", async () => {

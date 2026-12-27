@@ -731,6 +731,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   const [audioHintStartMs, setAudioHintStartMs] = useState<number | null>(null);
   const audioHintRecording = audioHintStartMs !== null;
   const recordingAudioRef = useRef(false);
+  const recordedChunkRef = useRef(false);
   const audioHintPendingRef = useRef<{
     id: string | null;
     startedAt: number;
@@ -2128,6 +2129,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     ) return;
 
     if (source === "recording" && !audioHintRecording) {
+      recordedChunkRef.current = false;
       recordingAudioRef.current = true;
       setAudioHintStartMs(Date.now());
       return;
@@ -2440,8 +2442,11 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
             .slice(0, SERVER_STT_CONTEXT_HINT_MAX_CHARS);
         };
 
+        const capturingQuestion = () =>
+          dictationActiveRef.current || recordingAudioRef.current || !!audioHintPendingRef.current?.sendAfterChunk;
+
         const maybeAutoRecoverAudioDevices = (reason: string) => {
-          if (audioAutoProbeInFlight) {
+          if (audioAutoProbeInFlight || capturingQuestion()) {
             return;
           }
           const now = Date.now();
@@ -2473,7 +2478,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
             probeAllOutputDevices: true,
           })
             .then((probe) => {
-              if (disposed || endingRef.current) {
+              if (!isSessionActive() || capturingQuestion()) {
                 return;
               }
 
@@ -2636,7 +2641,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
             }
 
             const dictating = dictationActiveRef.current;
-            const fastCapture = dictating || recordingAudioRef.current || Boolean(audioHintPendingRef.current?.sendAfterChunk);
+            const fastCapture = capturingQuestion();
             const chunk = await captureServerSttChunk({
               durationSeconds: SERVER_STT_STREAM_CHUNK_SECONDS,
               durationMs: fastCapture ? ACTIVE_CAPTURE_CHUNK_MS : undefined,
@@ -2670,8 +2675,33 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                 : { mic: micHasLocalSignal, system: systemHasLocalSignal },
             );
 
-            silentMicChunkCount = micHasLocalSignal ? 0 : silentMicChunkCount + 1;
-            silentSystemChunkCount = systemHasLocalSignal ? 0 : silentSystemChunkCount + 1;
+            silentMicChunkCount = fastCapture || micHasLocalSignal ? 0 : silentMicChunkCount + 1;
+            silentSystemChunkCount = fastCapture || systemHasLocalSignal ? 0 : silentSystemChunkCount + 1;
+
+            const micPayload = chunk.microphone.wav_base64?.trim() || "";
+            const systemPayload = chunk.system_audio.wav_base64?.trim() || "";
+            const pending = audioHintPendingRef.current;
+            if (micPayload || systemPayload) {
+              socket.send(JSON.stringify({
+                type: "chunk",
+                micWavBase64: micPayload || undefined,
+                systemWavBase64: systemPayload || undefined,
+                lang: connectedLanguage,
+              }));
+              setIsRecognitionReady(true);
+              if (recordingAudioRef.current || pending?.sendAfterChunk) recordedChunkRef.current = true;
+            }
+            // A stopped device can yield an empty last chunk. Finish on the first
+            // capture after Stop, before device fallback or a silent-track return.
+            if (pending?.sendAfterChunk) {
+              const send = pending.sendAfterChunk;
+              pending.sendAfterChunk = undefined;
+              if (recordedChunkRef.current) {
+                send();
+              } else {
+                audioHintMsgRef.current({ type: "error", message: t("Запись пуста. Проверьте микрофон и повторите вопрос.") });
+              }
+            }
 
             if (
               liveSettings.microphoneDeviceId &&
@@ -2697,8 +2727,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               return;
             }
 
-            const micPayload = chunk.microphone.wav_base64?.trim() || "";
-            const systemPayload = chunk.system_audio.wav_base64?.trim() || "";
             const levelLogNow = Date.now();
             if (levelLogNow - lastChunkLevelLogAt >= 5000) {
               lastChunkLevelLogAt = levelLogNow;
@@ -2760,21 +2788,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               return;
             }
 
-            socket.send(
-              JSON.stringify({
-                type: "chunk",
-                micWavBase64: micPayload || undefined,
-                systemWavBase64: systemPayload || undefined,
-                lang: connectedLanguage,
-              }),
-            );
-            setIsRecognitionReady(true);
-            const pending = audioHintPendingRef.current;
-            if (pending?.sendAfterChunk) {
-              const send = pending.sendAfterChunk;
-              pending.sendAfterChunk = undefined;
-              send();
-            }
             maybeAutoTranscribeLatest();
 
             const audioHintHelp = t("Нажмите «{n}с», чтобы отправить последние {n} сек. аудио.", {
@@ -3314,6 +3327,10 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       // A clipboard image counts as visual context exactly like the scissors do,
       // so intent detection and the empty-question guard must both see it.
       const clipboardImageBase64 = withScreenshot ? null : pastedImageBase64;
+      if (clipboardImageBase64 && useSessionStore.getState().uploadsUsed >= planLimits.uploadsPerInterview) {
+        setLastLlmError(t("Лимит загрузок исчерпан. Уберите изображение, чтобы отправить текст."));
+        return;
+      }
       const willAttachImage = withScreenshot || Boolean(clipboardImageBase64);
       const hasTextQuestion =
         transcriptCandidateMessages.length > 0 || manualQuestionText.length > 0;
@@ -3551,7 +3568,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         setDictationHint(null);
       }
       if (clipboardImageBase64) {
-        setPastedImageBase64(null);
+        setPastedImageBase64((image) => image === clipboardImageBase64 ? null : image);
       }
       flushContextBuffer();
 
@@ -3624,9 +3641,14 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         if (message === proxyUiTimeoutMessage) requestController.abort();
 
         // Restore a failed draft only if the user hasn't moved on to a new one.
-        if (questionText && !manualQuestionRef.current && !dictationActiveRef.current) {
-          manualQuestionRef.current = questionText;
-          setManualQuestion(questionText);
+        if (!manualQuestionRef.current && !dictationActiveRef.current) {
+          if (questionText) {
+            manualQuestionRef.current = questionText;
+            setManualQuestion(questionText);
+          }
+          if (clipboardImageBase64) {
+            setPastedImageBase64((image) => image ?? clipboardImageBase64);
+          }
         }
         finishLlmResponse(0, { id: responseId, text: "" });
 

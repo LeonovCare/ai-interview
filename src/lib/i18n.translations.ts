@@ -437,6 +437,8 @@ export const EN_TRANSLATIONS: Record<string, string> = {
   "Лимит аудио-подсказок за собес исчерпан": "Audio hint limit reached for this interview",
   "Аудиопоток ещё подключается": "Connecting audio",
   "Не удалось отправить запись на сервер.": "Could not send the recording to the server.",
+  "Запись пуста. Проверьте микрофон и повторите вопрос.": "No audio was recorded. Check the microphone and ask again.",
+  "Лимит загрузок исчерпан. Уберите изображение, чтобы отправить текст.": "Upload limit reached. Remove the image to send text.",
   "Время ожидания ответа истекло. Запишите вопрос ещё раз.": "The request timed out. Record your question again.",
   "Не удалось получить ответ по записи. Повторите вопрос.": "Could not get an answer from the recording. Ask again.",
   "{n}с": "{n}s",
