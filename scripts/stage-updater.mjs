@@ -40,12 +40,35 @@ function upload(name, data) {
 }
 
 const release = draft();
-const generated = readAsset(release, "latest.json");
-const alreadyStaged = digest(generated) === legacyDigest;
-const current = alreadyStaged ? readAsset(release, "latest-v2.json") : generated;
+const generated = asset(release, "latest.json") && readAsset(release, "latest.json");
+const saved = asset(release, "latest-v2.json") && readAsset(release, "latest-v2.json");
+const alreadyStaged = generated && digest(generated) === legacyDigest;
+const legacy = alreadyStaged ? generated : readAsset(api("tags/v0.1.23"), "latest.json");
+assert.equal(digest(legacy), legacyDigest);
+
+// A bundle rerun starts with the platforms in latest.json, which can be V1.
+// Retain previously staged V2 targets unless the action actually rebuilt them.
+const incoming = alreadyStaged ? undefined : generated;
+let current = incoming ?? saved;
+assert(current, "Missing V2 update manifest");
 const manifest = JSON.parse(current);
 assert.equal(manifest.version, version);
-for (const platform of ["windows-x86_64", "windows-x86_64-nsis", "windows-x86_64-msi", "darwin-aarch64", "darwin-x86_64"]) {
+if (incoming && saved) {
+  const previous = JSON.parse(saved);
+  assert.equal(previous.version, version);
+  const oldTargets = JSON.parse(legacy).platforms;
+  const targets = { ...previous.platforms };
+  for (const [platform, entry] of Object.entries(manifest.platforms)) {
+    const old = oldTargets[platform];
+    if (old && old.url === entry.url && old.signature === entry.signature) continue;
+    targets[platform] = entry;
+  }
+  manifest.platforms = targets;
+  current = Buffer.from(JSON.stringify(manifest, null, 2));
+}
+
+const required = ["windows-x86_64", "windows-x86_64-nsis", "windows-x86_64-msi", "darwin-aarch64", "darwin-x86_64"];
+for (const platform of new Set([...required, ...Object.keys(manifest.platforms)])) {
   const entry = manifest.platforms[platform];
   assert(entry?.signature, "Missing signature for " + platform);
   const name = decodeURIComponent(new URL(entry.url).pathname.split("/").pop());
@@ -54,10 +77,6 @@ for (const platform of ["windows-x86_64", "windows-x86_64-nsis", "windows-x86_64
   assert.equal(asset(release, name + ".sig")?.digest, "sha256:" + digest(entry.signature));
 }
 
-if (!alreadyStaged) {
-  const legacy = readAsset(api("tags/v0.1.23"), "latest.json");
-  assert.equal(digest(legacy), legacyDigest);
-  upload("latest-v2.json", current);
-  upload("latest.json", legacy);
-}
+if (incoming) upload("latest-v2.json", current);
+if (!alreadyStaged) upload("latest.json", legacy);
 console.log("Update feeds staged for", version, "and 0.1.23");
