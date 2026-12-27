@@ -31,7 +31,7 @@ interface SessionState {
   updateMessage: (id: string, updates: Partial<ChatMessage>) => void;
   setLlmResponse: (resp: LlmResponse) => void;
   appendLlmText: (text: string) => void;
-  finishLlmResponse: (totalLatencyMs: number) => void;
+  finishLlmResponse: (totalLatencyMs: number, result?: Pick<LlmResponse, "id" | "text">) => void;
   flushContextBuffer: () => void;
   setLlmLoading: (v: boolean) => void;
   trimMessages: (limitBytes: number) => void;
@@ -196,27 +196,36 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         : s.llmResponses,
     })),
 
-  finishLlmResponse: (totalLatencyMs) =>
-    set((s) => ({
-      lastLlmResponse: s.lastLlmResponse
-        ? { ...s.lastLlmResponse, isStreaming: false, totalLatencyMs }
-        : null,
-      llmResponses: s.lastLlmResponse
-        ? s.llmResponses.map((response) =>
-            response.id === s.lastLlmResponse?.id
-              ? { ...response, isStreaming: false, totalLatencyMs }
-              : response,
-          )
-        : s.llmResponses,
-      isLlmLoading: false,
-      llmLatencies: [
-        ...s.llmLatencies,
-        {
-          firstToken: s.lastLlmResponse?.firstTokenLatencyMs ?? 0,
-          total: totalLatencyMs,
-        },
-      ],
-    })),
+  finishLlmResponse: (totalLatencyMs, result) =>
+    set((s) => {
+      const current = s.lastLlmResponse;
+      if (!current?.isStreaming || (result && current.id !== result.id)) return s;
+      if (result && !result.text) {
+        return {
+          isLlmLoading: false,
+          lastLlmResponse: null,
+          llmResponses: s.llmResponses.filter((item) => item.id !== result.id),
+        };
+      }
+
+      // HTTP and audio hints arrive as a single message.
+      const finished = {
+        ...current,
+        text: result?.text ?? current.text,
+        firstTokenLatencyMs: current.firstTokenLatencyMs ?? totalLatencyMs,
+        totalLatencyMs,
+        isStreaming: false,
+      };
+      return {
+        lastLlmResponse: finished,
+        llmResponses: s.llmResponses.map((item) => item.id === finished.id ? finished : item),
+        isLlmLoading: false,
+        llmLatencies: [
+          ...s.llmLatencies,
+          { firstToken: finished.firstTokenLatencyMs, total: totalLatencyMs },
+        ],
+      };
+    }),
 
   flushContextBuffer: () => set({ contextBuffer: [] }),
 

@@ -379,8 +379,21 @@ export async function setSecureApiKey(apiKey: string): Promise<void> {
   return invoke("set_secure_api_key", { apiKey });
 }
 
-export async function getDeviceIdentity(): Promise<DeviceIdentity> {
-  return invoke("get_device_identity");
+// On Windows this lookup starts reg.exe. Share it across requests in this
+// window, but let a transient failure retry on the next request.
+let deviceIdentity: Promise<DeviceIdentity> | undefined;
+
+export function getDeviceIdentity(): Promise<DeviceIdentity> {
+  deviceIdentity ??= invoke<DeviceIdentity>("get_device_identity")
+    .then((identity) => {
+      if (!identity.fingerprint.trim()) deviceIdentity = undefined;
+      return identity;
+    })
+    .catch((error) => {
+      deviceIdentity = undefined;
+      throw error;
+    });
+  return deviceIdentity;
 }
 
 export async function getLicenseStatus(): Promise<LicenseStatus> {

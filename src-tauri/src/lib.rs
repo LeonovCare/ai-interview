@@ -89,6 +89,10 @@ pub fn run() {
         .on_window_event(|window, event| {
             let lock = window.state::<commands::InterviewWindowLock>();
 
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                commands::on_capture_window_destroyed(window.label());
+            }
+
             if window.label() == "overlay" {
                 if matches!(event, tauri::WindowEvent::Destroyed) {
                     let app = window.app_handle();

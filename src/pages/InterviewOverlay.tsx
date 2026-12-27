@@ -28,7 +28,8 @@ import { useHistoryStore } from "@/stores/history";
 import { useGlobalShortcuts } from "@/hooks/useGlobalShortcuts";
 import {
   buildLiveSttWebSocketUrl,
-  formatProxyHintResponse,
+  formatHintSections,
+  LICENSE_ERROR_MESSAGES,
   ProxyApiError,
   PROXY_BASE_URL,
   requestLiveSttTranscribeLatest,
@@ -40,6 +41,7 @@ import {
 import { useLicenseStore } from "@/stores/license";
 import { getLanguageLabel, getLanguageShortLabel } from "@/lib/languages";
 import { isKnownSubtitleCreditNoise } from "@/lib/sttNoise";
+import { LiveSttLicenseError, openLiveSttSocket, runLiveSttLoop } from "@/lib/liveSttConnection";
 import { describeDroppedSelection, repairAudioSelection } from "@/lib/audioSelection";
 import { appendUtterance, dictationAcceptsTrack } from "@/lib/speechInput";
 import { countHiddenPhrases, selectVisibleMessages } from "@/lib/transcriptWindow";
@@ -58,7 +60,6 @@ import { buildAssistantContext } from "@/lib/interviewContext";
 import type {
   ChatMessage,
   DictationSource,
-  LlmResponse,
   PrimaryLanguage,
   SessionRecord,
 } from "@/lib/types";
@@ -96,26 +97,17 @@ const SCREENSHOT_STREAM_READY_TIMEOUT_MS = 4000;
 const SETTINGS_HYDRATION_WATCHDOG_MS = 2500;
 const STT_AUTOSTART_ENABLED = true;
 const STT_STRICT_AUDIO_MODE = true;
-/**
- * Recognition runs locally on Whisper: audio never leaves the machine, mixed-language
- * speech works without swapping models, and the request to the backend carries text
- * instead of a WAV — which is what used to trip the 1 MB limit on the upstream proxy.
- *
- * Kept as a constant rather than deleted so the server path stays reachable if the
- * local engine has to be bypassed.
- */
+// Live audio is buffered on the server. Text and screenshot requests use HTTP.
 const STT_ENGINE_SERVER_ONLY = true;
+const AUDIO_HINT_TIMEOUT_MS = 45_000;
 const SERVER_STT_OPTIMISTIC_START = true;
 const SERVER_STT_STREAM_CHUNK_SECONDS = 1;
 const SERVER_STT_LOOP_GAP_MS = 100;
-// While dictating we drain the capture runtime far more often so words reach the
-// input field close to real time instead of once per second.
-const DICTATION_CHUNK_MS = 250;
+// Drain more often during dictation and voice questions to reduce the wait
+// for the end of the phrase.
+const ACTIVE_CAPTURE_CHUNK_MS = 250;
 const DICTATION_FINAL_WAIT_MS = 1800;
 const DICTATION_MAX_DURATION_MS = 2 * 60 * 1000;
-const SERVER_STT_RETRY_BASE_MS = 1200;
-const SERVER_STT_WS_READY_TIMEOUT_MS = 15000;
-const SERVER_STT_TRANSCRIBE_WINDOW_SECONDS = 12;
 const SERVER_STT_BUFFER_RETAIN_TAIL_SECONDS = 0;
 const SERVER_STT_CONTEXT_HINT_MAX_CHARS = 420;
 const SERVER_STT_AUTO_TRANSCRIBE_ENABLED = false;
@@ -127,7 +119,6 @@ const SERVER_STT_AUDIO_AUTOPROBE_AFTER_SILENT_CHUNKS = 5;
 const SERVER_STT_AUDIO_AUTOPROBE_COOLDOWN_MS = 30000;
 const TRANSCRIPT_MEMORY_MESSAGE_LIMIT = 16;
 const TRANSCRIPT_MEMORY_MAX_AGE_MS = 3 * 60 * 1000;
-const TRANSCRIPT_MEMORY_FALLBACK_WITH_SCREENSHOT_ONLY = true;
 
 type TranscriptAssessment = {
   usable: boolean;
@@ -158,11 +149,20 @@ type DictationServerEvent = {
 };
 
 type LastHintMeta = {
+  sections?: ReturnType<typeof formatHintSections>;
   hintId: string | null;
   taskType: string | null;
   question: string;
   hadScreenshot: boolean;
   intent: InterviewIntent;
+};
+
+type AudioHintMessage = {
+  type?: string;
+  code?: string;
+  hintId?: string;
+  output?: string;
+  message?: string;
 };
 
 type FeedbackUiState = {
@@ -324,8 +324,7 @@ function getRecentTranscriptMemoryMessages(messages: ChatMessage[]): ChatMessage
   const recentMessages = transcriptMessages.filter(
     (message) => now - message.timestamp <= TRANSCRIPT_MEMORY_MAX_AGE_MS,
   );
-  const candidates = recentMessages.length > 0 ? recentMessages : transcriptMessages;
-  return candidates.slice(Math.max(0, candidates.length - TRANSCRIPT_MEMORY_MESSAGE_LIMIT));
+  return recentMessages.slice(-TRANSCRIPT_MEMORY_MESSAGE_LIMIT);
 }
 
 function buildWarmupUiState(snapshot: SttWarmupSnapshot): SttWarmupUiState | null {
@@ -616,7 +615,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     addMessage,
     updateMessage,
     setLlmResponse,
-    appendLlmText,
     finishLlmResponse,
     flushContextBuffer,
     trimMessages,
@@ -638,7 +636,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [newMsgCount, setNewMsgCount] = useState(0);
-  const [aiPanelAtBottom, setAiPanelAtBottom] = useState(true);
   const [lastLlmError, setLastLlmError] = useState<string | null>(null);
   // Ref flag so we announce "license expired" once per expiry episode instead of
   // spamming a marker on every F8/F9 while the license is expired.
@@ -689,7 +686,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     error: null,
   });
   const safeModeNoticeShownRef = useRef(false);
-  const aiPanelRef = useRef<HTMLDivElement>(null);
   const cropContainerRef = useRef<HTMLDivElement | null>(null);
   const cropImageRef = useRef<HTMLImageElement | null>(null);
   const cropStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -732,14 +728,16 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   // stream is already running (STT_ENGINE_SERVER_ONLY), so we only track how long we
   // recorded and the server drains exactly that tail. The socket's message handler
   // lives inside the live-socket effect, so it reaches the latest renderer via a ref.
-  const [audioHintRecording, setAudioHintRecording] = useState(false);
-  const audioHintStartRef = useRef(0);
-  // True between sending hint.audio and getting a hint/error back, so the socket
-  // can tell an audio-hint error apart from a background stream error.
-  const audioHintPendingRef = useRef(false);
-  const audioHintMsgRef = useRef<
-    (payload: { type?: string; output?: string; nextSteps?: string[]; message?: string; code?: string }) => void
-  >(() => {});
+  const [audioHintStartMs, setAudioHintStartMs] = useState<number | null>(null);
+  const audioHintRecording = audioHintStartMs !== null;
+  const recordingAudioRef = useRef(false);
+  const audioHintPendingRef = useRef<{
+    id: string | null;
+    startedAt: number;
+    timeoutId: number;
+    sendAfterChunk?: () => void;
+  } | null>(null);
+  const audioHintMsgRef = useRef<(payload: AudioHintMessage) => void>(() => {});
   // "Last N seconds" quick hint: a second button that grabs the trailing window of
   // the already-running audio stream and sends it to the server in one click — no manual
   // start/stop like push-to-talk. The window length is the user's own setting
@@ -892,15 +890,21 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   }, [messages.length, isAtBottom]);
 
   useEffect(() => {
+    // Keep the latest question visible when the answer panel changes the
+    // available height. Leave the position alone while reading older messages.
+    const chat = chatContainerRef.current;
+    if (!chat || !isAtBottom || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      chat.scrollTop = chat.scrollHeight;
+    });
+    observer.observe(chat);
+    return () => observer.disconnect();
+  }, [isAtBottom]);
+
+  useEffect(() => {
     const limitBytes = settings.chatMemoryLimitMb * 1024 * 1024;
     trimMessages(limitBytes);
   }, [messages.length, settings.chatMemoryLimitMb, trimMessages]);
-
-  useEffect(() => {
-    if (aiPanelAtBottom) {
-      aiPanelRef.current?.scrollTo({ top: aiPanelRef.current.scrollHeight });
-    }
-  }, [lastLlmResponse?.text, aiPanelAtBottom]);
 
   const resolveConcreteAudioSelection = useCallback(
     async (request?: {
@@ -2060,180 +2064,121 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     startDictation();
   }, [startDictation, stopDictation]);
 
-  // Push-to-talk audio hint. Toggle: first press starts recording, second press
-  // drains the recorded audio on the server and sends it to the model as one clip.
-  // No local Whisper, no transcript text — the interviewer's voice goes to the
-  // model directly, which is what keeps stray words out of the buffer.
-  const toggleAudioHint = useCallback(() => {
-    const live = serverSttLiveRef.current;
-    if (!live.socket || live.socket.readyState !== WebSocket.OPEN || !live.streamId) {
-      addMessage({
-        id: crypto.randomUUID(),
-        timestamp: Date.now(),
-        source: "ai_marker",
-        text: "Аудиопоток к серверу ещё не подключён. Подождите пару секунд и попробуйте снова.",
-        isFinal: true,
-      });
-      return;
-    }
-    if (!audioHintRecording && audioHintsRemaining <= 0) {
-      addMessage({
-        id: crypto.randomUUID(),
-        timestamp: Date.now(),
-        source: "ai_marker",
-        text: `Лимит аудио-подсказок за собес исчерпан (${planLimits.audioHintsPerInterview} на тарифе «${planLimits.title}»).`,
-        isFinal: true,
-      });
-      return;
-    }
-    if (!audioHintRecording) {
-      audioHintStartRef.current = Date.now();
-      setAudioHintRecording(true);
-      addMessage({
-        id: crypto.randomUUID(),
-        timestamp: Date.now(),
-        source: "ai_marker",
-        text: "🎙 Записываю вопрос… нажмите ещё раз, чтобы отправить.",
-        isFinal: true,
-      });
-      return;
-    }
-    // Second press: stop and send. The stream ran continuously, so the last
-    // `elapsed` seconds are exactly what was recorded between the two presses.
-    const elapsedSeconds = Math.max(
-      1,
-      Math.min(60, Math.ceil((Date.now() - audioHintStartRef.current) / 1000)),
-    );
-    setAudioHintRecording(false);
+  const beginHint = useCallback((intent: InterviewIntent | null) => {
+    const id = crypto.randomUUID();
     setLastLlmError(null);
-    setLlmResponse({
-      id: crypto.randomUUID(),
-      timestamp: Date.now(),
-      text: "",
-      isStreaming: true,
-    });
-    audioHintPendingRef.current = true;
-    try {
-      live.socket.send(
-        JSON.stringify({
+    setLastRequestIntent(intent);
+    setLastHintMeta(null);
+    setCopiedResponse(false);
+    setFeedbackUi({ sending: null, sentRating: null, отзываId: null, error: null });
+    setLlmResponse({ id, timestamp: Date.now(), text: "", isStreaming: true });
+    return id;
+  }, [setLlmResponse]);
+
+  const handleAudioHintMessage = useCallback((payload: AudioHintMessage) => {
+    const pending = audioHintPendingRef.current;
+    if (!pending) return;
+
+    audioHintPendingRef.current = null;
+    window.clearTimeout(pending.timeoutId);
+    setAudioHintTailSending(false);
+    if (!pending.id) {
+      // Transmission failed before a new answer was started. Keep the old one.
+      useSessionStore.getState().setLlmLoading(false);
+      setLastLlmError(payload.message || t("Не удалось отправить запись на сервер."));
+      return;
+    }
+    if (useSessionStore.getState().lastLlmResponse?.id !== pending.id) return;
+
+    const output = payload.type === "hint" && typeof payload.output === "string"
+      ? payload.output.trim()
+      : "";
+    if (!output) {
+      setLastLlmError(payload.message || t("Не удалось получить ответ по записи. Повторите вопрос."));
+      finishLlmResponse(0, { id: pending.id, text: "" });
+      return;
+    }
+    if (payload.hintId) {
+      setLastHintMeta({
+        hintId: payload.hintId,
+        taskType: "AUDIO",
+        question: "",
+        hadScreenshot: false,
+        intent: { mode: "AUTO", reason: t("Голосовой вопрос") },
+      });
+    }
+    finishLlmResponse(performance.now() - pending.startedAt, { id: pending.id, text: output });
+  }, [finishLlmResponse, t]);
+
+  const stopRecording = useCallback(() => {
+    recordingAudioRef.current = false;
+    setAudioHintStartMs(null);
+  }, []);
+
+  // Both controls consume the same server-side audio buffer and quota. The
+  // protocol has no request ID, so never have two answers pending on a socket.
+  const requestAudioHint = (source: "recording" | "tail") => {
+    const session = useSessionStore.getState();
+    const { socket, streamId } = serverSttLiveRef.current;
+    if (
+      !session.isActive || session.mode === "safe" || endingRef.current ||
+      session.isLlmLoading || audioHintPendingRef.current ||
+      session.audioHintsUsed >= planLimits.audioHintsPerInterview ||
+      !socket || socket.readyState !== WebSocket.OPEN || !streamId
+    ) return;
+
+    if (source === "recording" && !audioHintRecording) {
+      recordingAudioRef.current = true;
+      setAudioHintStartMs(Date.now());
+      return;
+    }
+    if (source === "tail" && audioHintRecording) return;
+
+    stopRecording();
+    setAudioHintTailSending(source === "tail");
+    session.setLlmLoading(true);
+    const timeoutId = window.setTimeout(() => {
+      if (audioHintPendingRef.current?.timeoutId !== timeoutId) return;
+      handleAudioHintMessage({
+        type: "error",
+        message: t("Время ожидания ответа истекло. Запишите вопрос ещё раз."),
+      });
+      // Retire the socket so a delayed reply cannot answer the next question.
+      socket.close();
+    }, AUDIO_HINT_TIMEOUT_MS);
+    const send = () => {
+      const pending = audioHintPendingRef.current;
+      if (!pending || pending.timeoutId !== timeoutId) return;
+      const seconds = audioHintStartMs === null
+        ? settings.audioHintWindowSeconds
+        : Math.max(1, Math.min(60, Math.ceil((Date.now() - audioHintStartMs) / 1000)));
+      try {
+        socket.send(JSON.stringify({
           type: "hint.audio",
-          seconds: elapsedSeconds,
+          seconds,
           context: buildAssistantContext({
             topic: settings.interviewContext,
             files: settings.contextFiles,
           }),
-        }),
-      );
-      noteAudioHintUsed();
-    } catch (error) {
-      audioHintPendingRef.current = false;
-      finishLlmResponse(0);
-      setLastLlmError("Не удалось отправить запись на сервер.");
-      logWarn("audioHint.send", "Failed to send hint.audio", error);
-    }
-  }, [
-    audioHintRecording,
-    audioHintsRemaining,
-    addMessage,
-    noteAudioHintUsed,
-    planLimits,
-    setLlmResponse,
-    finishLlmResponse,
-    settings.interviewContext,
-    settings.contextFiles,
-  ]);
-
-  // "Last N seconds" quick hint: unlike push-to-talk there is no start/stop — one
-  // click sends the user's configured trailing window (settings, 3–15s) as an
-  // explicit `seconds`, the same protocol push-to-talk uses. Reuses its pending
-  // flag, routing and display path.
-  const sendQuickAudioHint = useCallback(() => {
-    const live = serverSttLiveRef.current;
-    if (!live.socket || live.socket.readyState !== WebSocket.OPEN || !live.streamId) {
-      addMessage({
-        id: crypto.randomUUID(),
-        timestamp: Date.now(),
-        source: "ai_marker",
-        text: "Аудиопоток к серверу ещё не подключён. Подождите пару секунд и попробуйте снова.",
-        isFinal: true,
-      });
-      return;
-    }
-    // Don't overlap with an active push-to-talk recording or an in-flight hint.
-    if (audioHintRecording || audioHintPendingRef.current) {
-      return;
-    }
-    if (audioHintsRemaining <= 0) {
-      addMessage({
-        id: crypto.randomUUID(),
-        timestamp: Date.now(),
-        source: "ai_marker",
-        text: `Лимит аудио-подсказок за собес исчерпан (${planLimits.audioHintsPerInterview} на тарифе «${planLimits.title}»).`,
-        isFinal: true,
-      });
-      return;
-    }
-    setLastLlmError(null);
-    setLlmResponse({
-      id: crypto.randomUUID(),
-      timestamp: Date.now(),
-      text: "",
-      isStreaming: true,
-    });
-    audioHintPendingRef.current = true;
-    setAudioHintTailSending(true);
-    try {
-      live.socket.send(
-        JSON.stringify({
-          type: "hint.audio",
-          seconds: settings.audioHintWindowSeconds,
-          context: buildAssistantContext({
-            topic: settings.interviewContext,
-            files: settings.contextFiles,
-          }),
-        }),
-      );
-      noteAudioHintUsed();
-    } catch (error) {
-      audioHintPendingRef.current = false;
-      setAudioHintTailSending(false);
-      finishLlmResponse(0);
-      setLastLlmError("Не удалось отправить запись на сервер.");
-      logWarn("audioHint.tail.send", "Failed to send hint.audio tail", error);
-    }
-  }, [
-    audioHintRecording,
-    audioHintsRemaining,
-    addMessage,
-    noteAudioHintUsed,
-    planLimits,
-    setLlmResponse,
-    finishLlmResponse,
-    settings.audioHintWindowSeconds,
-    settings.interviewContext,
-    settings.contextFiles,
-  ]);
-
-  // The live socket's message handler is created inside an effect; route audio-hint
-  // results to the current renderer through a ref so we don't rebuild the socket.
-  const handleAudioHintMessage = useCallback(
-    (payload: { type?: string; output?: string; nextSteps?: string[]; message?: string }) => {
-      audioHintPendingRef.current = false;
-      setAudioHintTailSending(false);
-      if (payload.type === "hint") {
-        const output = (payload.output ?? "").trim();
-        appendLlmText(
-          output ||
-            "Не удалось сформировать ответ по записи. Повторите вопрос короче и нажмите запись ещё раз.",
-        );
-        finishLlmResponse(0);
+        }));
+      } catch (error) {
+        handleAudioHintMessage({ type: "error", message: t("Не удалось отправить запись на сервер.") });
+        logWarn("audioHint.send", "Failed to send hint.audio", error);
         return;
       }
-      finishLlmResponse(0);
-      setLastLlmError(payload.message || "Сервер не смог обработать запись.");
-    },
-    [appendLlmText, finishLlmResponse],
-  );
+      pending.id = beginHint(null);
+      noteAudioHintUsed();
+    };
+    // A recording ends between captures. Queue its request behind the last
+    // chunk on this socket so the server hears the end of the question.
+    audioHintPendingRef.current = {
+      id: null,
+      startedAt: performance.now(),
+      timeoutId,
+      sendAfterChunk: source === "recording" ? send : undefined,
+    };
+    if (source === "tail") send();
+  };
 
   useEffect(() => {
     audioHintMsgRef.current = handleAudioHintMessage;
@@ -2328,6 +2273,34 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
 
     if (STT_ENGINE_SERVER_ONLY) {
       let disposed = false;
+      const controller = new AbortController();
+      const isSessionActive = () =>
+        !disposed && useSessionStore.getState().isActive && !endingRef.current;
+
+      const interruptSpeech = () => {
+        sttAcceptingResultsRef.current = false;
+        setIsRecognitionReady(false);
+        dictationRecordingRef.current = false;
+        finishDictationLocally(t("Соединение с распознаванием прервалось."));
+        stopRecording();
+        if (audioHintPendingRef.current) {
+          audioHintMsgRef.current({
+            type: "error",
+            message: t("Соединение прервалось. Запишите вопрос ещё раз."),
+          });
+        }
+      };
+
+      const closeLiveSocket = () => {
+        const socket = serverSttLiveRef.current.socket;
+        if (socket) {
+          socket.onmessage = null;
+          socket.onclose = null;
+          socket.close();
+          serverSttLiveRef.current = { socket: null, streamId: null };
+        }
+        interruptSpeech();
+      };
 
       async function setupServerStt() {
         const {
@@ -2358,50 +2331,25 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         setActiveSttLanguage(initialSettings.primaryLanguage);
         setSttWarmupModelId(null);
         setSttWarmupUi(null);
-        sttAcceptingResultsRef.current = true;
-        serverSttLiveRef.current.socket?.close();
+        closeLiveSocket();
         await stopServerSttLiveCapture().catch((error) => {
           logWarn("speech.setup", "Server live audio capture reset failed before setup", {
             detail: toErrorDetail(error),
           });
         });
-        serverSttLiveRef.current = { socket: null, streamId: null };
-        setIsRecognitionReady(false);
+        if (!isSessionActive()) return;
+        setSttStatusText(t("Подключаем микрофон и системный звук…"));
         if (SERVER_STT_OPTIMISTIC_START) {
           setIsSttStarting(false);
           setSttStartupStartedAt(null);
           setSttStartupElapsedMs(0);
-          setSttStatusText("Подключаем серверный аудиобуфер...");
-          addMessage({
-            id: crypto.randomUUID(),
-            timestamp: Date.now(),
-            source: "ai_marker",
-            text: "Подключаем аудиобуфер к серверу. Распознавание выполнится только по кнопке «Отправить».",
-            isFinal: true,
-          });
         } else {
-          setSttStatusText(
-            "Подключаем серверный аудиобуфер микрофона и системного звука...",
-          );
           setSttStartupStartedAt(Date.now());
           setSttStartupElapsedMs(0);
           setIsSttStarting(true);
         }
 
         const resolveLanguageTag = (value: string) => value.split("-")[0]?.toLowerCase() || "ru";
-        const closeLiveSocket = () => {
-          const currentSocket = serverSttLiveRef.current.socket;
-          if (currentSocket) {
-            try {
-              currentSocket.close();
-            } catch {
-              // no-op
-            }
-          }
-          serverSttLiveRef.current = { socket: null, streamId: null };
-          setIsRecognitionReady(false);
-        };
-
         const connectLiveSocket = async () => {
           const currentSettings = useSettingsStore.getState();
           const liveLicenseKey = currentSettings.apiKey.trim();
@@ -2420,76 +2368,29 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
             baseUrl: effectiveProxyBaseUrl,
           });
 
-          const connection = await withTimeout(
-            new Promise<{ socket: WebSocket; streamId: string }>((resolve, reject) => {
-              let settled = false;
-              const socket = new WebSocket(wsUrl);
-
-              const fail = (reason: string) => {
-                if (settled) {
-                  return;
-                }
-                settled = true;
-                try {
-                  socket.close();
-                } catch {
-                  // no-op
-                }
-                reject(new Error(reason));
-              };
-
-              socket.onmessage = (event) => {
-                try {
-                  const payload = JSON.parse(String(event.data)) as {
-                    type?: string;
-                    streamId?: string;
-                    message?: string;
-                  };
-                  if (payload.type === "ready" && payload.streamId?.trim()) {
-                    if (settled) {
-                      return;
-                    }
-                    settled = true;
-                    resolve({ socket, streamId: payload.streamId.trim() });
-                    return;
-                  }
-                  if (payload.type === "error") {
-                    fail(payload.message || "Сервер отклонил подключение live STT.");
-                  }
-                } catch {
-                  fail("Сервер вернул некорректный ответ live STT websocket.");
-                }
-              };
-              socket.onerror = () => {
-                fail("Не удалось открыть live STT websocket.");
-              };
-              socket.onclose = (event) => {
-                if (!settled) {
-                  fail(
-                    event.reason ||
-                      `Live STT websocket закрыт до инициализации (code=${event.code}).`,
-                  );
-                }
-              };
-            }),
-            SERVER_STT_WS_READY_TIMEOUT_MS,
-            "Серверный live-поток не ответил вовремя.",
-          );
+          if (!isSessionActive()) return;
+          const connection = await openLiveSttSocket(wsUrl, controller.signal);
+          if (!isSessionActive()) {
+            connection.socket.close();
+            return;
+          }
 
           connection.socket.onmessage = (event) => {
+            if (!isSessionActive() || serverSttLiveRef.current.socket !== connection.socket) return;
             try {
-              const payload = JSON.parse(String(event.data)) as {
-                type?: string;
-                message?: string;
-                output?: string;
-                nextSteps?: string[];
-                code?: string;
-              };
-              // Push-to-talk answer (or its failure) goes to the audio-hint renderer.
-              if (
-                payload.type === "hint" ||
-                (payload.type === "error" && audioHintPendingRef.current)
-              ) {
+              const payload = JSON.parse(String(event.data)) as AudioHintMessage;
+              // Background chunks keep arriving while an audio hint is computed.
+              // Their errors must not release the pending request for a new hint.
+              if (payload.type === "error" && payload.code?.startsWith("LIVE_STT_")) {
+                if (payload.code === "LIVE_STT_STREAM_MISSING") {
+                  connection.socket.close();
+                } else {
+                  setSttStatusText(payload.message || t("Соединение с распознаванием прервалось."));
+                }
+                return;
+              }
+              const pending = audioHintPendingRef.current;
+              if (pending?.id && (payload.type === "hint" || payload.type === "error")) {
                 audioHintMsgRef.current(payload);
                 return;
               }
@@ -2506,25 +2407,21 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           };
 
           connection.socket.onclose = () => {
-            if (!disposed) {
-              setIsRecognitionReady(false);
-              setSttStatusText("Live-поток аудио отключен. Пытаемся переподключиться...");
-            }
-            // The dictation session lives on this socket; if it drops mid-phrase the
-            // user has to know their words stopped being captured.
-            finishDictationLocally("Соединение с распознаванием прервалось.");
+            if (!isSessionActive() || serverSttLiveRef.current.socket !== connection.socket) return;
+            interruptSpeech();
+            setSttStatusText(t("Соединение с распознаванием прервалось."));
           };
 
           serverSttLiveRef.current = {
             socket: connection.socket,
             streamId: connection.streamId,
           };
-          setIsRecognitionReady(true);
-          return { lang };
+          connectedLanguage = lang;
+          sttAcceptingResultsRef.current = true;
         };
 
         let firstChunkSettled = false;
-        let consecutiveErrors = 0;
+        let recovering = false;
         let startupNoticeShown = false;
         let autoTranscribeInFlight = false;
         let lastAutoTranscribeAt = Date.now();
@@ -2714,44 +2611,44 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
             });
         };
 
-        await connectLiveSocket().then((connection) => {
-          connectedLanguage = connection.lang;
-        });
-
-        while (!disposed && useSessionStore.getState().isActive && !endingRef.current) {
-          const liveSettings = useSettingsStore.getState();
-          const liveLicenseKey = liveSettings.apiKey.trim();
-          if (!liveLicenseKey) {
-            setSttStatusText("Лицензионный ключ отсутствует. Live-распознавание остановлено.");
-            break;
+        const settleStartup = () => {
+          if (firstChunkSettled) return;
+          firstChunkSettled = true;
+          if (!SERVER_STT_OPTIMISTIC_START) {
+            setIsSttStarting(false);
+            setSttStartupStartedAt(null);
+            setSttStartupElapsedMs(0);
           }
+        };
 
-          try {
+        await runLiveSttLoop({
+          signal: controller.signal,
+          isActive: () => isSessionActive() && !!useSettingsStore.getState().apiKey.trim(),
+          sendChunk: async () => {
+            if (!serverSttLiveRef.current.socket) {
+              await connectLiveSocket();
+              if (!isSessionActive()) return;
+            }
+            const liveSettings = useSettingsStore.getState();
             const socket = serverSttLiveRef.current.socket;
             if (!socket || socket.readyState !== WebSocket.OPEN || !serverSttLiveRef.current.streamId) {
               throw new Error("Live STT websocket не подключен.");
             }
 
             const dictating = dictationActiveRef.current;
+            const fastCapture = dictating || recordingAudioRef.current || Boolean(audioHintPendingRef.current?.sendAfterChunk);
             const chunk = await captureServerSttChunk({
               durationSeconds: SERVER_STT_STREAM_CHUNK_SECONDS,
-              durationMs: dictating ? DICTATION_CHUNK_MS : undefined,
+              durationMs: fastCapture ? ACTIVE_CAPTURE_CHUNK_MS : undefined,
               microphoneDeviceId: liveSettings.microphoneDeviceId || undefined,
               systemAudioDeviceId: liveSettings.systemAudioDeviceId || undefined,
             });
 
-            if (disposed) {
-              return;
+            if (!isSessionActive()) return;
+            if (socket.readyState !== WebSocket.OPEN || serverSttLiveRef.current.socket !== socket) {
+              throw new Error("Audio socket closed during capture.");
             }
-
-            if (!firstChunkSettled && !SERVER_STT_OPTIMISTIC_START) {
-              firstChunkSettled = true;
-              setIsSttStarting(false);
-              setSttStartupStartedAt(null);
-              setSttStartupElapsedMs(0);
-            } else if (!firstChunkSettled) {
-              firstChunkSettled = true;
-            }
+            settleStartup();
 
             if (chunk.microphone.available) {
               sttSignalSeenRef.current.mic = true;
@@ -2785,7 +2682,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                 "Выбранный микрофон недоступен. Переключились на системный по умолчанию, проверьте список устройств.",
               );
               await sleep(SERVER_STT_LOOP_GAP_MS);
-              continue;
+              return;
             }
 
             if (
@@ -2797,7 +2694,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                 "Выбранное устройство системного звука недоступно. Переключились на системное по умолчанию.",
               );
               await sleep(SERVER_STT_LOOP_GAP_MS);
-              continue;
+              return;
             }
 
             const micPayload = chunk.microphone.wav_base64?.trim() || "";
@@ -2860,7 +2757,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                   : "Поток аудио активен, но речь пока не обнаружена.",
               );
               await sleep(SERVER_STT_LOOP_GAP_MS);
-              continue;
+              return;
             }
 
             socket.send(
@@ -2871,9 +2768,21 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                 lang: connectedLanguage,
               }),
             );
+            setIsRecognitionReady(true);
+            const pending = audioHintPendingRef.current;
+            if (pending?.sendAfterChunk) {
+              const send = pending.sendAfterChunk;
+              pending.sendAfterChunk = undefined;
+              send();
+            }
             maybeAutoTranscribeLatest();
 
-            if (dictating) {
+            const audioHintHelp = t("Нажмите «{n}с», чтобы отправить последние {n} сек. аудио.", {
+              n: liveSettings.audioHintWindowSeconds,
+            });
+            if (recovering) {
+              setSttStatusText(t("Соединение с аудиосервером восстановлено."));
+            } else if (dictating) {
               setSttStatusText("Идёт запись вопроса. Слова появляются в строке ввода.");
             } else if (audioAutoProbeInFlight) {
               setSttStatusText("Проверяем реальные аудиоустройства. Продолжайте говорить...");
@@ -2886,69 +2795,63 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                 `Системный звук есть, микрофон почти тихий: ${formatLiveTrackDevice(chunk.microphone)}.`,
               );
             } else {
-              setSttStatusText(
-                `Аудиобуфер активен. Нажмите «Отправить», чтобы распознать последние ${SERVER_STT_TRANSCRIBE_WINDOW_SECONDS} секунд.`,
-              );
+              setSttStatusText(audioHintHelp);
             }
-            if (!startupNoticeShown) {
+            if (!startupNoticeShown || recovering) {
               startupNoticeShown = true;
               addMessage({
                 id: crypto.randomUUID(),
                 timestamp: Date.now(),
                 source: "ai_marker",
-                text:
-                  `Аудио пишется в серверный буфер. STT-запрос выполняется только по кнопке «Отправить» и берёт последние ${SERVER_STT_TRANSCRIBE_WINDOW_SECONDS} секунд.`,
+                text: recovering ? t("Соединение с аудиосервером восстановлено.") : audioHintHelp,
                 isFinal: true,
               });
             }
 
-            consecutiveErrors = 0;
+            recovering = false;
             // No idle gap while dictating: every pause here is a pause before the
             // next words show up in the input field.
-            if (!dictationActiveRef.current) {
+            if (!dictationActiveRef.current && !recordingAudioRef.current) {
               await sleep(SERVER_STT_LOOP_GAP_MS);
             }
-          } catch (error) {
-            if (disposed) {
-              return;
-            }
-
-            if (!firstChunkSettled && !SERVER_STT_OPTIMISTIC_START) {
-              firstChunkSettled = true;
-              setIsSttStarting(false);
-              setSttStartupStartedAt(null);
-              setSttStartupElapsedMs(0);
-            } else if (!firstChunkSettled) {
-              firstChunkSettled = true;
-            }
-
-            consecutiveErrors += 1;
-            const detail = toErrorDetail(error);
-            if (!firstChunkSettled) {
-              setSttStatusText(`Сервер STT не дал первый ответ: ${detail}`);
-            } else {
-              setSttStatusText(`Серверное распознавание: ${detail}`);
-            }
-            if (consecutiveErrors <= 2 || consecutiveErrors % 5 === 0) {
+          },
+          onFailure: async (error, failures, delayMs) => {
+            settleStartup();
+            recovering = true;
+            const hadStream = !!serverSttLiveRef.current.socket;
+            closeLiveSocket();
+            setAudioActivity({ mic: false, system: false });
+            const notice = t("Связь с аудиосервером прервалась. Повторная попытка через {seconds} с.", {
+              seconds: Math.ceil(delayMs / 1000),
+            });
+            setSttStatusText(notice);
+            if (failures === 1) {
               addMessage({
                 id: crypto.randomUUID(),
                 timestamp: Date.now(),
                 source: "ai_marker",
-                text: `Сбой live-потока: ${detail}`,
+                text: notice,
                 isFinal: true,
+              });
+              // A WebSocket constructor error can include the authenticated URL.
+              logWarn("speech.live", "Audio stream interrupted, retrying", {
+                phase: hadStream ? "streaming" : "connecting",
+                errorType: error instanceof Error ? error.name : typeof error,
               });
             }
 
-            closeLiveSocket();
-            const retryDelay = Math.min(5000, SERVER_STT_RETRY_BASE_MS * consecutiveErrors);
-            await sleep(retryDelay);
-            if (disposed || !useSessionStore.getState().isActive || endingRef.current) {
-              break;
+            // Discard audio buffered during the outage before starting a new stream.
+            if (hadStream) {
+              await stopServerSttLiveCapture().catch((error) => {
+                logWarn("speech.live", "Could not stop interrupted audio capture", error);
+              });
             }
-            await connectLiveSocket().then((connection) => {
-              connectedLanguage = connection.lang;
-            });
-          }
+          },
+        });
+
+        if (disposed) return;
+        if (isSessionActive() && !useSettingsStore.getState().apiKey.trim()) {
+          setSttStatusText("Лицензионный ключ отсутствует. Live-распознавание остановлено.");
         }
 
         closeLiveSocket();
@@ -2959,12 +2862,31 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         });
       }
 
-      void setupServerStt();
+      void setupServerStt().catch((error) => {
+        if (disposed) return;
+        closeLiveSocket();
+        setIsSttStarting(false);
+        if (error instanceof LiveSttLicenseError) {
+          useLicenseStore.getState().noteServerLicenseError(error.code);
+          const notice = LICENSE_ERROR_MESSAGES[error.code] ?? t("Проверьте лицензионный ключ.");
+          setSttStatusText(notice);
+          addMessage({
+            id: crypto.randomUUID(),
+            timestamp: Date.now(),
+            source: "ai_marker",
+            text: notice,
+            isFinal: true,
+          });
+          return;
+        }
+        setSttStatusText(t("Соединение с распознаванием прервалось."));
+        logWarn("speech.setup", "Could not start server audio", error);
+      });
 
       return () => {
         disposed = true;
-        sttAcceptingResultsRef.current = false;
-        serverSttLiveRef.current.socket?.close();
+        controller.abort();
+        closeLiveSocket();
         void import("@/lib/tauri").then(({ stopServerSttLiveCapture }) =>
           stopServerSttLiveCapture().catch((error) => {
             logWarn("speech.setup", "Server live audio capture cleanup failed on dispose", {
@@ -2972,8 +2894,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
             });
           }),
         );
-        serverSttLiveRef.current = { socket: null, streamId: null };
-        setIsRecognitionReady(false);
         setIsSttStarting(false);
         setSttStartupStartedAt(null);
         setSttStartupElapsedMs(0);
@@ -3210,6 +3130,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     serverSttRestartNonce,
     handleDictationEvent,
     finishDictationLocally,
+    stopRecording,
+    t,
   ]);
 
   const handleChatScroll = useCallback(() => {
@@ -3218,12 +3140,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 50;
     setIsAtBottom(atBottom);
     if (atBottom) setNewMsgCount(0);
-  }, []);
-
-  const handleAiPanelScroll = useCallback(() => {
-    const el = aiPanelRef.current;
-    if (!el) return;
-    setAiPanelAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 50);
   }, []);
 
   const jumpToBottom = useCallback(() => {
@@ -3359,12 +3275,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     }
   }, [closeCropDialog, cropDialogImageBase64, cropRect]);
 
-  const sendToLlm = useCallback(
-    async (withScreenshot = false) => {
-      if (isLlmLoading) {
-        logWarn("llm.request", "Skipped send request: previous request still loading");
-        return;
-      }
+  const requestTextHint = useCallback(
+    async (withScreenshot: boolean, requestController: AbortController) => {
       if (!settings.apiKey) {
         logWarn("llm.request", "Skipped send request: license key is missing");
         addMessage({
@@ -3386,8 +3298,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         await stopDictation();
       }
 
-      let contextMessages = contextBuffer;
-      const rejectedLiveTranscriptReasons: string[] = [];
+      if (requestController.signal.aborted) return;
+      const { contextBuffer, messages } = useSessionStore.getState();
       const manualQuestionText = manualQuestionRef.current.trim();
       // The dictated text is deliberately NOT cleared here. This runs before the
       // scissors dialog, and cancelling it returns early — clearing now threw away a
@@ -3395,32 +3307,9 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       // below, once the request is certain to go out.
       const hadDictatedText = dictationProducedTextRef.current;
 
-      let transcriptCandidateMessages = getTranscriptMessages(contextMessages);
-      if (!manualQuestionText && transcriptCandidateMessages.length === 0) {
-        const canUseTranscriptMemory =
-          withScreenshot && TRANSCRIPT_MEMORY_FALLBACK_WITH_SCREENSHOT_ONLY;
-        const rememberedMessages = canUseTranscriptMemory
-          ? getRecentTranscriptMemoryMessages(useSessionStore.getState().messages)
-          : [];
-        if (rememberedMessages.length > 0) {
-          transcriptCandidateMessages = rememberedMessages;
-          contextMessages = rememberedMessages;
-          setSttStatusText(
-            "Свежий аудио-фрагмент пустой. Используем последние распознанные реплики сессии.",
-          );
-          logInfo("llm.request", "Using transcript memory after empty live STT window", {
-            transcriptMessages: rememberedMessages.length,
-            oldestAgeMs: Date.now() - rememberedMessages[0].timestamp,
-            newestAgeMs:
-              Date.now() - rememberedMessages[rememberedMessages.length - 1].timestamp,
-          });
-        } else if (rejectedLiveTranscriptReasons.length > 0) {
-          logWarn("llm.request", "Skipped transcript memory fallback after rejected live STT", {
-            rejectedReasons: rejectedLiveTranscriptReasons,
-          });
-        } else if (!canUseTranscriptMemory) {
-          logInfo("llm.request", "Skipped transcript memory fallback for audio-only request");
-        }
+      let transcriptCandidateMessages = getTranscriptMessages(contextBuffer);
+      if (!manualQuestionText && !transcriptCandidateMessages.length && withScreenshot) {
+        transcriptCandidateMessages = getRecentTranscriptMemoryMessages(messages);
       }
       // A clipboard image counts as visual context exactly like the scissors do,
       // so intent detection and the empty-question guard must both see it.
@@ -3437,7 +3326,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           id: crypto.randomUUID(),
           timestamp: Date.now(),
           source: "ai_marker",
-          text: "Введите вопрос вручную или дождитесь расшифровки перед отправкой.",
+          text: t("Введите вопрос или прикрепите изображение."),
           isFinal: true,
         });
         return;
@@ -3448,28 +3337,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         });
       }
 
-      const resp: LlmResponse = {
-        id: crypto.randomUUID(),
-        timestamp: Date.now(),
-        text: "",
-        isStreaming: true,
-      };
-      setLlmResponse(resp);
-      setLastHintMeta(null);
-      setFeedbackUi({
-        sending: null,
-        sentRating: null,
-        отзываId: null,
-        error: null,
-      });
-      /** Unwinds the pending response panel so a send that never happens leaves no trace. */
       const abortBeforeRequest = (markerText: string, reason: string) => {
         logInfo("llm.request", "Send aborted before the request left", { reason });
-        useSessionStore.setState((s) => ({
-          lastLlmResponse: null,
-          llmResponses: s.llmResponses.filter((response) => response.id !== resp.id),
-          isLlmLoading: false,
-        }));
         addMessage({
           id: crypto.randomUUID(),
           timestamp: Date.now(),
@@ -3507,7 +3376,9 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         });
         try {
           const fullScreenshotBase64 = await captureScreenshotAsBase64Png();
+          if (requestController.signal.aborted) return;
           const cropResult = await openCropDialog(fullScreenshotBase64, manualQuestionText);
+          if (requestController.signal.aborted) return;
           if (cropResult === null) {
             // Cancel has to unwind the whole send: without the screenshot there is
             // nothing left to ask, and the UI would sit waiting for an answer
@@ -3559,7 +3430,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         intentSourceText,
         willAttachImage,
       );
-      setLastRequestIntent(requestIntent);
 
       const effectiveContextMessages = questionText
         ? []
@@ -3614,7 +3484,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           "Скриншот приложен. Если вопрос относится к коду или ошибке на экране, учитывай это в ответе.",
         );
         imageBase64Png = screenshotBase64;
-        noteSnipUsed();
         logInfo("llm.screenshot", "Screenshot attached as image", {
           base64Length: screenshotBase64.length,
           handlingMode: settings.imageHandlingMode,
@@ -3639,7 +3508,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           "К вопросу приложено изображение из буфера обмена. Если на нём код или ошибка, учитывай это в ответе.",
         );
         imageBase64Png = clipboardImageBase64;
-        noteUploadUsed();
         logInfo("llm.screenshot", "Clipboard image attached", {
           base64Length: clipboardImageBase64.length,
           handlingMode: settings.imageHandlingMode,
@@ -3658,15 +3526,11 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         }
       }
 
-      // Only now is the request certain to go out, so this is the point where the
-      // input is consumed. Doing it earlier lost the typed question on cancel.
-      addMessage({
-        id: crypto.randomUUID(),
-        timestamp: Date.now(),
-        source: "ai_marker",
-        text: `Запрос отправлен. Режим: ${getIntentModeLabel(requestIntent.mode)}.`,
-        isFinal: true,
-      });
+      if (requestController.signal.aborted) return;
+      // A cancelled crop must leave the previous answer and its feedback intact.
+      const responseId = beginHint(requestIntent);
+      if (screenshotBase64) noteSnipUsed();
+      if (clipboardImageBase64) noteUploadUsed();
       if (questionText) {
         addMessage({
           id: crypto.randomUUID(),
@@ -3676,7 +3540,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           isFinal: true,
         });
       }
-      if (manualQuestionText) {
+      if (manualQuestionText && manualQuestionRef.current.trim() === manualQuestionText) {
         setManualQuestion("");
         manualQuestionRef.current = "";
       }
@@ -3691,10 +3555,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       }
       flushContextBuffer();
 
-      abortRef.current?.abort();
-      const requestController = new AbortController();
-      abortRef.current = requestController;
-      const proxyUiTimeoutMs = withScreenshot ? 45_000 : 30_000;
+      const proxyUiTimeoutMs = imageBase64Png ? 45_000 : 30_000;
       const proxyUiTimeoutMessage = `Сервис отвечает слишком долго (>${Math.round(proxyUiTimeoutMs / 1000)} сек). Проверьте сеть и повторите попытку.`;
 
       try {
@@ -3722,6 +3583,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           proxyUiTimeoutMs + 1000,
           proxyUiTimeoutMessage,
         );
+        if (requestController.signal.aborted || useSessionStore.getState().lastLlmResponse?.id !== responseId) return;
         // A successful hint after an expiry episode means the license was
         // renewed (e.g. from the phone/bot). Clear the badge and announce once.
         if (licenseExpiredAnnouncedRef.current) {
@@ -3735,65 +3597,38 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
             isFinal: true,
           });
         }
-        const formatted = formatProxyHintResponse(response, {
+        const sections = formatHintSections(response, {
           expectedIntentMode: requestIntent.mode,
         });
-        const hadEmptyFormatted = !formatted.trim();
-        const safeFormatted = hadEmptyFormatted
-          ? "Не удалось сформировать содержательный ответ. Повторите вопрос короче и нажмите «Отправить» ещё раз."
-          : formatted;
+        if (!sections.text) {
+          throw new Error(t("Сервис вернул пустой ответ. Повторите вопрос."));
+        }
         setLastHintMeta({
+          sections,
           hintId: response.hintId ?? null,
           taskType: response.taskType ?? null,
           question: requestQuestion,
-          hadScreenshot: withScreenshot,
+          hadScreenshot: Boolean(imageBase64Png),
           intent: requestIntent,
         });
         const totalMs = performance.now() - startedAtMs;
         logInfo("assistant.request", "Received service response", {
           latencyMs: Math.round(totalMs),
-          responseChars: safeFormatted.length,
-          hadEmptyFormatted,
+          responseChars: sections.text.length,
         });
 
-        useSessionStore.setState((s) => ({
-          lastLlmResponse: s.lastLlmResponse
-            ? {
-                ...s.lastLlmResponse,
-                text: safeFormatted,
-                isStreaming: false,
-                firstTokenLatencyMs: totalMs,
-              }
-            : null,
-          llmResponses: s.lastLlmResponse
-            ? s.llmResponses.map((response) =>
-                response.id === s.lastLlmResponse?.id
-                  ? {
-                      ...response,
-                      text: safeFormatted,
-                      isStreaming: false,
-                      firstTokenLatencyMs: totalMs,
-                    }
-                  : response,
-              )
-            : s.llmResponses,
-        }));
-
-        if (hadEmptyFormatted) {
-          logWarn("llm.request", "Service response was empty after formatting. Fallback text applied.");
-        }
-
-        finishLlmResponse(totalMs);
+        finishLlmResponse(totalMs, { id: responseId, text: sections.text });
       } catch (err) {
+        if (requestController.signal.aborted || useSessionStore.getState().lastLlmResponse?.id !== responseId) return;
         const message = err instanceof Error ? err.message : "Неизвестная ошибка сервиса";
-        if (message === proxyUiTimeoutMessage) {
-          requestController.abort();
+        if (message === proxyUiTimeoutMessage) requestController.abort();
+
+        // Restore a failed draft only if the user hasn't moved on to a new one.
+        if (questionText && !manualQuestionRef.current && !dictationActiveRef.current) {
+          manualQuestionRef.current = questionText;
+          setManualQuestion(questionText);
         }
-        if (message === "Запрос был отменен." && endingRef.current) {
-          logInfo("llm.request", "Request was canceled during interview ending");
-          finishLlmResponse(0);
-          return;
-        }
+        finishLlmResponse(0, { id: responseId, text: "" });
 
         // License expired mid-interview: never interrupt the interview. Announce
         // once, keep transcription running, and let the next F8/F9 retry (which
@@ -3814,7 +3649,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               isFinal: true,
             });
           }
-          finishLlmResponse(0);
           return;
         }
 
@@ -3830,39 +3664,44 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
 
         logError("assistant.request", "Service request failed", { message, error: err });
         setLastLlmError(message);
-        addMessage({
-          id: crypto.randomUUID(),
-          timestamp: Date.now(),
-          source: "ai_marker",
-          text: `Ошибка сервиса: ${message}`,
-          isFinal: true,
-        });
-        appendLlmText(`\n\n[Ошибка: ${message}]`);
-        finishLlmResponse(0);
-      } finally {
-        if (abortRef.current === requestController) {
-          abortRef.current = null;
-        }
       }
     },
     [
       addMessage,
-      appendLlmText,
-      contextBuffer,
+      beginHint,
       finishLlmResponse,
       flushContextBuffer,
-      isLlmLoading,
       noteSnipUsed,
       noteUploadUsed,
       openCropDialog,
       pastedImageBase64,
       planLimits,
-      setLlmResponse,
       settings,
       snipsRemaining,
       stopDictation,
+      t,
     ],
   );
+
+  const sendToLlm = useCallback(async (withScreenshot = false) => {
+    // A hotkey and a click can arrive before React commits the disabled state.
+    const session = useSessionStore.getState();
+    if (!session.isActive || session.isLlmLoading || recordingAudioRef.current || endingRef.current) return;
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    session.setLlmLoading(true);
+    try {
+      await requestTextHint(withScreenshot, controller);
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        if (useSessionStore.getState().isLlmLoading && !audioHintPendingRef.current) {
+          session.setLlmLoading(false);
+        }
+      }
+    }
+  }, [requestTextHint]);
 
   const sendAiFeedback = useCallback(
     async (rating: AiFeedbackRating) => {
@@ -3900,6 +3739,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           appVersion: __APP_VERSION__,
         });
 
+        if (useSessionStore.getState().lastLlmResponse?.id !== lastLlmResponse.id) return;
         setFeedbackUi({
           sending: null,
           sentRating: rating,
@@ -3912,6 +3752,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           hintId: lastHintMeta.hintId,
         });
       } catch (error) {
+        if (useSessionStore.getState().lastLlmResponse?.id !== lastLlmResponse.id) return;
         const detail =
           error instanceof Error ? error.message : "Не удалось отправить отзыва.";
         setFeedbackUi({
@@ -3989,7 +3830,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
             : undefined,
         metrics: metricsSnapshot,
         transcript: snapshot.messages.slice(-120),
-        aiResponses: snapshot.llmResponses.slice(-30),
+        aiResponses: snapshot.llmResponses.filter((item) => item.text.trim()).slice(-30),
         finalReport: undefined,
       };
 
@@ -4135,6 +3976,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         return;
       }
       const endedAt = Date.now();
+      abortRef.current?.abort();
+      abortRef.current = null;
       const saved = persistSessionToHistoryRef.current(endedAt);
       if (saved) {
         useSessionStore.getState().endSession();
@@ -4275,14 +4118,16 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   const switchLanguageHkLabel = formatHotkey(
     settings.hotkeys.find((h) => h.action === "switch_stt_language")?.keys ?? [],
   );
-  // Once recognition is running, sending is always allowed: the transcript may fill
-  // in between the click and the request, and blocking the button until something has
-  // already been recognised just makes the app look frozen.
   const hasQuestionToSend =
-    contextBuffer.length > 0 ||
+    contextBuffer.some((message) => message.source !== "ai_marker" && message.text.trim()) ||
     manualQuestion.trim().length > 0 ||
     Boolean(pastedImageBase64) ||
-    isRecognitionReady;
+    isDictating;
+  const audioUnavailable =
+    sessionMode === "safe" || !isRecognitionReady || isLlmLoading || audioHintsRemaining <= 0;
+  const recordingMs = audioHintRecording && startedAt
+    ? Math.max(0, startedAt + elapsedMs - audioHintStartMs)
+    : 0;
   const dictationTrigger = settings.dictationTrigger;
   const dictationSourceHint =
     settings.dictationSource === "system"
@@ -4366,13 +4211,13 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       : isRecognitionReady
         ? {
             label: "Слушаю",
-            title: t("Речь собеседника попадает в поле вопроса."),
+            title: t("Аудио подключено. Для голосовой подсказки нажмите на микрофон."),
             className: "border-success/25 bg-success-muted text-success",
             spinner: false,
           }
         : {
             label: "Звук не идёт",
-            title: t("Распознавание не запущено — перезапустите аудио или проверьте устройства."),
+            title: sttStatusText,
             className: "border-warning/25 bg-warning-muted text-warning",
             spinner: false,
           };
@@ -4380,8 +4225,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   return (
     <div className={приложениеRootClassName}>
       {/* Header */}
-      <div className="flex items-center justify-between gap-4 border-b border-border bg-bg-card/80 px-4 py-2.5 shrink-0 backdrop-blur-sm">
-        <div className="flex items-center gap-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-bg-card/80 px-4 py-2.5 shrink-0 backdrop-blur-sm">
+        <div className="contents min-[600px]:flex min-[600px]:items-center min-[600px]:gap-2 min-[700px]:gap-3.5">
           {/* Ambient status: no chrome, so the timer stays the only anchor here */}
           <div className="flex items-center gap-2.5">
             <AudioSignal
@@ -4415,7 +4260,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               группой с разделителями — компактнее и спокойнее, чем ряд отдельных
               пилюль. Ножницы скрыты на фри — там их нет вовсе, «0» читался бы как
               исчерпанный лимит. */}
-          <div className="flex h-7 shrink-0 items-center overflow-hidden rounded-full border border-border bg-bg-secondary/60">
+          <div className="flex h-7 shrink-0 items-center overflow-hidden rounded-full border border-border bg-bg-secondary/60 max-[600px]:order-last">
             <span className="inline-flex h-full items-center gap-1 px-2">
               <Clock className="h-3.5 w-3.5 text-text-muted" />
               <span className="font-mono text-xs tabular-nums text-text-primary">
@@ -4454,7 +4299,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {/* Узкое окно: подписи кнопок прячутся, остаются иконки с тултипами. */}
           <button
             type="button"
@@ -4693,8 +4538,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       </div>
 
       {/* AI Response Panel */}
-      {lastLlmResponse && (
-        <div className="mx-4 mb-3 flex max-h-[48vh] shrink-0 flex-col overflow-hidden rounded-2xl border border-border bg-bg-card shadow-[0_1px_2px_rgba(20,22,40,0.04),0_18px_44px_-28px_rgba(24,28,55,0.24)]">
+      {lastLlmResponse && (lastLlmResponse.isStreaming || lastLlmResponse.text) && (
+        <div className="mx-4 mb-3 flex min-h-0 max-h-[48vh] flex-col overflow-hidden rounded-2xl border border-border bg-bg-card shadow-[0_1px_2px_rgba(20,22,40,0.04),0_18px_44px_-28px_rgba(24,28,55,0.24)]">
           <div className="flex shrink-0 items-center gap-2 border-b border-border bg-bg-secondary/60 px-3 py-2">
             <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-accent shadow-[0_2px_6px_-2px_rgba(59,91,219,0.55)]">
               <Bot className="h-3 w-3 text-white" />
@@ -4702,43 +4547,51 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
             <span className="text-xs font-semibold text-text-primary">{t("Подсказка")}</span>
             {lastRequestIntent && (
               <span
-                className="rounded-full border border-accent/20 bg-accent-muted px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.12em] text-accent"
+                className="min-w-0 truncate rounded-full border border-accent/20 bg-accent-muted px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.1em] text-text-primary"
                 title={lastRequestIntent.reason}
               >
                 {t(getIntentModeLabel(lastRequestIntent.mode))}
               </span>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                void copyLastResponse();
-              }}
-              className="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[10px] text-text-secondary hover:bg-bg-tertiary/60 hover:text-text-primary transition-colors"
-              title={t("Копировать")}
-            >
-              <Copy className="h-3 w-3" />
-              {copiedResponse ? t("Скопировано") : t("Копировать")}
-            </button>
-            {lastLlmResponse.isStreaming && (
-              <Loader2 className="w-3 h-3 text-accent animate-spin" />
+            {lastLlmResponse.isStreaming ? (
+              <Loader2 className="ml-auto h-4 w-4 animate-spin text-accent" />
+            ) : (
+              <button
+                type="button"
+                onClick={() => void copyLastResponse()}
+                className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs text-text-secondary hover:bg-bg-tertiary/60 hover:text-text-primary transition-colors"
+                title={t("Копировать")}
+              >
+                <Copy className="h-3 w-3" />
+                <span className="max-[460px]:sr-only">{copiedResponse ? t("Скопировано") : t("Копировать")}</span>
+              </button>
             )}
-            {!lastLlmResponse.isStreaming && lastLlmResponse.totalLatencyMs && (
-              <span className="font-mono text-[10px] tabular-nums text-text-muted">
-                {(lastLlmResponse.totalLatencyMs / 1000).toFixed(1)}s
+            {lastLlmResponse.totalLatencyMs != null && lastLlmResponse.totalLatencyMs > 0 && (
+              <span className="shrink-0 font-mono text-[10px] tabular-nums text-text-muted">
+                {lastLlmResponse.totalLatencyMs < 100
+                  ? t("{n} мс", { n: Math.round(lastLlmResponse.totalLatencyMs) })
+                  : t("{n}с", { n: (lastLlmResponse.totalLatencyMs / 1000).toFixed(1) })}
               </span>
             )}
           </div>
           <div
-            ref={aiPanelRef}
-            onScroll={handleAiPanelScroll}
+            key={lastLlmResponse.id}
             className="min-h-0 flex-1 overflow-y-auto px-4 py-3"
           >
-            <p className="whitespace-pre-wrap text-sm leading-relaxed text-text-primary select-text">
-              {lastLlmResponse.text || (
+            <div role="status" className="space-y-3 whitespace-pre-wrap [overflow-wrap:anywhere] text-sm leading-relaxed text-text-primary select-text">
+              {lastHintMeta?.sections?.code ? (
+                <>
+                  {lastHintMeta.sections.output && <p>{lastHintMeta.sections.output}</p>}
+                  <pre className="overflow-x-auto rounded-lg border border-border bg-bg-secondary p-3 font-mono text-xs leading-relaxed">
+                    <code>{lastHintMeta.sections.code}</code>
+                  </pre>
+                  {lastHintMeta.sections.notes && <p>{lastHintMeta.sections.notes}</p>}
+                </>
+              ) : lastLlmResponse.text || (
                 <span className="text-text-muted">{t("Ждём ответ...")}</span>
               )}
-            </p>
-            {!lastLlmResponse.isStreaming && (
+            </div>
+            {!lastLlmResponse.isStreaming && lastHintMeta && (
               <div className="mt-3 flex flex-wrap items-center gap-1 border-t border-border pt-2">
                 <FeedbackButton
                   label={t("Хорошо")}
@@ -4775,8 +4628,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       )}
 
       {lastLlmError && (
-        <div className="mx-4 mb-3 shrink-0 rounded-xl border border-danger/25 bg-danger-muted px-3 py-2">
-          <p className="text-[11px] leading-relaxed text-danger">
+        <div role="alert" className="mx-4 mb-3 max-h-24 shrink-0 overflow-auto rounded-xl border border-danger/40 bg-bg-card px-3 py-2">
+          <p className="text-xs leading-relaxed text-text-primary [overflow-wrap:anywhere]">
             {t("Ошибка сервиса: {error}", { error: lastLlmError })}
           </p>
         </div>
@@ -4789,13 +4642,15 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           <div className="flex items-center gap-2">
             <input
               type="text"
+              aria-label={t("Вопрос")}
               value={manualQuestion}
               onChange={(event) => {
                 dictationProducedTextRef.current = false;
+                manualQuestionRef.current = event.target.value;
                 setManualQuestion(event.target.value);
               }}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !event.repeat) {
                   event.preventDefault();
                   void sendToLlm(false);
                 }
@@ -4808,9 +4663,9 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                     settings.dictationSource === "system"
                     ? t("Ловим вопрос собеседника — текст появится здесь")
                     : t("Говорите — текст появится здесь")
-                  : t("Введите вопрос вручную или отправьте ножницы без текста")
+                  : t("Вопрос или изображение")
               }
-              className="h-9 w-full flex-1 bg-transparent text-sm text-text-primary placeholder:text-text-muted outline-none"
+              className="h-9 min-w-0 flex-1 bg-transparent text-sm text-text-primary placeholder:text-text-muted outline-none"
             />
             {manualQuestion.length > 0 && (
               // The field fills itself from the interviewer's speech, so there has to be
@@ -4829,8 +4684,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               type="button"
               // Push-to-talk audio hint: click to start recording the interviewer,
               // click again to send that clip straight to the server. No local dictation.
-              onClick={toggleAudioHint}
-              disabled={isSafeMode || (!audioHintRecording && audioHintsRemaining <= 0)}
+              onClick={() => requestAudioHint("recording")}
+              disabled={audioUnavailable}
               title={
                 isSafeMode
                   ? t("Режим без аудио: запись недоступна")
@@ -4843,7 +4698,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                         : t("Записать вопрос голосом")
               }
               aria-pressed={audioHintRecording}
-              aria-label={t("Голосовой вопрос")}
+              aria-label={audioHintRecording ? t("Остановить и отправить вопрос") : t("Голосовой вопрос")}
               className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                 audioHintRecording
                   ? "border-danger/30 bg-danger-muted text-danger"
@@ -4866,13 +4721,8 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               // "Last N seconds" quick hint: one click sends the trailing window of the
               // live audio stream straight to the server. Separate from push-to-talk (Mic) —
               // no start/stop. Window length (3–15s) is the user's setting (speech tab).
-              onClick={sendQuickAudioHint}
-              disabled={
-                isSafeMode ||
-                audioHintRecording ||
-                audioHintTailSending ||
-                audioHintsRemaining <= 0
-              }
+              onClick={() => requestAudioHint("tail")}
+              disabled={audioUnavailable || audioHintRecording}
               title={
                 isSafeMode
                   ? t("Режим без аудио: запись недоступна")
@@ -4897,9 +4747,29 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               ) : (
                 <History className="h-4 w-4" />
               )}
-              <span className="tabular-nums">{settings.audioHintWindowSeconds}с</span>
+              <span className="tabular-nums">{t("{n}с", { n: settings.audioHintWindowSeconds })}</span>
             </button>
           </div>
+          {audioHintRecording && (
+            <div className="flex min-h-8 items-center gap-2 rounded-lg bg-danger-muted px-2 text-xs text-text-primary">
+              <AudioLines className="h-4 w-4 shrink-0 text-danger" />
+              <span className="flex-1">
+                {recordingMs >= 60_000
+                  ? t("Отправятся последние 60 с")
+                  : t("Запись {time}", { time: formatElapsed(recordingMs) })}
+              </span>
+              <button
+                type="button"
+                onClick={stopRecording}
+                className="rounded-md px-2 py-1 font-medium hover:bg-danger/10"
+              >
+                {t("Отменить запись")}
+              </button>
+              <Button size="xs" variant="primary" onClick={() => requestAudioHint("recording")} disabled={audioUnavailable}>
+                {t("Отправить")}
+              </Button>
+            </div>
+          )}
           {pastedImageBase64 && (
             <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-secondary/60 p-1.5">
               <img
@@ -4933,19 +4803,13 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           {/* Actions live inside the composer card — one unit instead of a detached bar.
               flex-wrap is a safety net: the pair fits from the 400px minimum overlay
               width upward, and stacks instead of overflowing if it ever gets tighter. */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className={audioHintRecording ? "hidden" : "flex flex-wrap items-center gap-2"}>
             <Button
               variant="primary"
               size="sm"
               onClick={() => sendToLlm(false)}
-              disabled={isLlmLoading || !hasQuestionToSend}
-              icon={
-                isLlmLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Send className="h-4 w-4" />
-                )
-              }
+              disabled={isLlmLoading || audioHintRecording || !hasQuestionToSend}
+              icon={<Send className="h-4 w-4" />}
               className="flex-[3]"
             >
               <span className="flex items-center gap-2">
@@ -4959,7 +4823,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               variant="secondary"
               size="sm"
               onClick={() => sendToLlm(true)}
-              disabled={isLlmLoading || snipsRemaining <= 0}
+              disabled={isLlmLoading || audioHintRecording || snipsRemaining <= 0}
               title={
                 planLimits.scissorsPerInterview === 0
                   ? t("Ножницы недоступны на тарифе «{plan}»", { plan: planLimits.title })
@@ -4967,13 +4831,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                     ? t("Лимит ножниц за собес исчерпан")
                     : t("Осталось {n} за собес", { n: snipsRemaining })
               }
-              icon={
-                isLlmLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Scissors className="h-4 w-4" />
-                )
-              }
+              icon={<Scissors className="h-4 w-4" />}
               className="flex-[2]"
             >
               <span className="flex items-center gap-2">
