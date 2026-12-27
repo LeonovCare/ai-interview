@@ -1,32 +1,24 @@
-# Автообновления через GitHub Releases
+# Desktop updates through GitHub Releases
 
-Проект подготовлен под обновления через Tauri Updater и GitHub Releases.
+The app reads the signed Tauri updater manifest from
+`https://github.com/LeonovCare/ai-interview/releases/latest/download/latest.json`.
+The release build sets `TAURI_UPDATER_ENDPOINT` from the GitHub repository name.
+The public key in `src-tauri/updater/publickey.pem` must match the production signing key.
 
-Что уже сделано:
+## Release a version
 
-- в приложение встроен публичный ключ обновлений;
-- updater-artifacts включены в `src-tauri/tauri.conf.json`;
-- при GitHub-сборке endpoint обновлений подставляется автоматически как `https://github.com/<owner>/<repo>/releases/latest/download/latest.json`;
-- workflow для релиза лежит в `.github/workflows/release.yml`.
+1. Keep the app version in sync in `package.json`, `package-lock.json`,
+   `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`.
+   Confirm the intended version is unpublished.
+2. Merge the reviewed PR after the frontend and Rust checks pass. Confirm the commit on `main`.
+3. As the GitHub account configured in `PRODUCTION_OPERATOR`, run **Actions → release → Run workflow**
+   on `main`. The protected `production` environment allows this branch and requires approval.
+   Keep `TAURI_SIGNING_PRIVATE_KEY` and, for encrypted keys, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in this environment.
+4. Check the run's commit before approving the production jobs. Windows runs first, followed by Apple Silicon
+   and Intel macOS in sequence so that each build can extend the same `latest.json` in the draft.
+5. Verify the draft points to the tested commit. Check the installers, signatures and platform URLs in
+   `latest.json`. Leave the draft unpublished if a build or verification fails.
+6. Publish the draft as the latest stable release. Check that the public tag resolves to the tested commit,
+   then fetch the public updater manifest and verify the version, platforms and downloadable assets.
 
-Что нужно сделать один раз:
-
-1. Загрузить проект в GitHub-репозиторий.
-2. Добавить в `GitHub -> Settings -> Secrets and variables -> Actions` секреты:
-   - `TAURI_SIGNING_PRIVATE_KEY`
-     - содержимое файла `C:\Users\Dmitry\.tauri\ai-interview-updater.key`
-   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-     - пароль от ключа
-3. При выпуске новой версии обновить версию в:
-   - `package.json`
-   - `src-tauri/tauri.conf.json`
-4. Создать git tag вида `v0.1.1` и отправить его в GitHub.
-
-Что произойдет дальше:
-
-- GitHub Actions соберет Windows-установщик;
-- релиз опубликуется в GitHub Releases;
-- `latest.json` загрузится автоматически;
-- установленное приложение при запуске сможет предложить обновление пользователю.
-
-Перед публичным запуском лучше сохранить приватный updater-ключ в безопасном месте и не держать его только на одном компьютере.
+Pushing a tag does not start the workflow. The release action targets the dispatched commit.

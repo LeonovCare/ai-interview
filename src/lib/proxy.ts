@@ -761,19 +761,26 @@ export function formatProxyHintResponse(
   response: ProxyHintResponse,
   options: { expectedIntentMode?: string | null } = {},
 ): string {
+  return formatHintSections(response, options).text;
+}
+
+export function formatHintSections(
+  response: ProxyHintResponse,
+  options: { expectedIntentMode?: string | null } = {},
+) {
   const compactOutput = truncateText(response.output?.trim() ?? "", MAX_OUTPUT_CHARS);
   const compactCode = truncateCode(response.code ?? "");
   const shouldHideNextSteps = options.expectedIntentMode === "THEORY";
 
-  const sections = [
-    compactOutput,
-    formatNamedList("Код", compactCode ? [compactCode] : []),
+  const notes = [
     formatNamedList("Чек-лист", response.checklist ?? []),
     formatNamedList("Уточняющие вопросы", response.questions ?? []),
     formatNamedList("Следующие шаги", shouldHideNextSteps ? [] : (response.nextSteps ?? [])),
-  ].filter(Boolean);
+  ].filter(Boolean).join("\n\n");
 
-  return sections.join("\n\n").trim();
+  const text = [compactOutput, compactCode ? `Код:\n${compactCode}` : "", notes]
+    .filter(Boolean).join("\n\n");
+  return { text, output: compactOutput, code: compactCode, notes };
 }
 
 function formatNamedList(title: string, items: string[]): string {
@@ -783,10 +790,6 @@ function formatNamedList(title: string, items: string[]): string {
     .slice(0, MAX_LIST_ITEMS);
   if (normalized.length === 0) {
     return "";
-  }
-
-  if (title === "Код" && normalized.length === 1) {
-    return `${title}:\n${normalized[0]}`;
   }
 
   return `${title}:\n${normalized.map((item) => `- ${item}`).join("\n")}`;
@@ -800,19 +803,16 @@ function truncateText(value: string, maxChars: number): string {
 }
 
 function truncateCode(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return "";
+  // Strip blank lines without shifting the first line out of its code block.
+  const code = value.replace(/\r\n?/g, "\n").replace(/^(?:[ \t]*\n)+/, "").trimEnd();
+  const preview = code.split("\n", MAX_CODE_LINES).join("\n").slice(0, MAX_CODE_CHARS);
+  if (preview.length === code.length) {
+    return code;
   }
 
-  const lines = trimmed.split(/\r?\n/);
-  const limitedLines = lines.slice(0, MAX_CODE_LINES).join("\n");
-  const limitedText = truncateText(limitedLines, MAX_CODE_CHARS);
-
-  if (lines.length > MAX_CODE_LINES || trimmed.length > MAX_CODE_CHARS) {
-    return `${limitedText}\n...сокращено для удобства чтения`;
-  }
-  return limitedText;
+  // The character cap can fall between the two halves of a surrogate pair.
+  const completeText = preview.replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+  return `${completeText}\n...сокращено для удобства чтения`;
 }
 
 function toProxyLanguage(language: PrimaryLanguage): string {

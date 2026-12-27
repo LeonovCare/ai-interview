@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::WebviewUrl;
 use tauri::{Emitter, Manager};
@@ -60,8 +60,8 @@ const AUDIO_PROBE_MIN_RMS: f64 = 70.0;
 const AUDIO_PROBE_MIN_PEAK_ABS: i16 = 700;
 const SETTINGS_STATE_KEY: &str = "ai-interview-settings";
 static SERVER_STT_PREFERRED_ENDPOINT: AtomicUsize = AtomicUsize::new(usize::MAX);
-static SERVER_STT_LIVE_CAPTURE_RUNTIME: OnceLock<Mutex<Option<ServerSttLiveCaptureRuntime>>> =
-    OnceLock::new();
+static MAIN_LIVE_CAPTURE: LiveCapture = LiveCapture::new();
+static OVERLAY_LIVE_CAPTURE: LiveCapture = LiveCapture::new();
 
 fn app_window_url(_app: &tauri::AppHandle) -> WebviewUrl {
     #[cfg(debug_assertions)]
@@ -634,6 +634,7 @@ struct ServerSttLiveCaptureTrack {
 }
 
 struct ServerSttLiveCaptureRuntime {
+    generation: usize,
     microphone_device_id: Option<String>,
     system_audio_device_id: Option<String>,
     microphone: Option<ServerSttLiveCaptureTrack>,
@@ -790,8 +791,78 @@ fn build_capture_stream_handle(
     })
 }
 
-fn server_stt_live_capture_runtime_cell() -> &'static Mutex<Option<ServerSttLiveCaptureRuntime>> {
-    SERVER_STT_LIVE_CAPTURE_RUNTIME.get_or_init(|| Mutex::new(None))
+struct LiveCapture {
+    generation: AtomicUsize,
+    runtime: Mutex<Option<ServerSttLiveCaptureRuntime>>,
+}
+
+impl LiveCapture {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicUsize::new(0),
+            runtime: Mutex::new(None),
+        }
+    }
+
+    fn for_window(label: &str) -> Option<&'static Self> {
+        match label {
+            "main" => Some(&MAIN_LIVE_CAPTURE),
+            "overlay" => Some(&OVERLAY_LIVE_CAPTURE),
+            _ => None,
+        }
+    }
+
+    fn generation(&self) -> usize {
+        self.generation.load(AtomicOrdering::Acquire)
+    }
+
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, AtomicOrdering::AcqRel);
+    }
+
+    // Both startup and draining run on a worker. A stop may have happened while
+    // the worker was queued or while it was waiting for the next chunk.
+    fn lock_for_chunk(
+        &self,
+        generation: usize,
+    ) -> Result<MutexGuard<'_, Option<ServerSttLiveCaptureRuntime>>, String> {
+        let guard = self
+            .runtime
+            .lock()
+            .map_err(|_| "Failed to lock live server STT audio runtime.".to_string())?;
+        if self.generation() != generation {
+            return Err("Live audio capture was stopped.".to_string());
+        }
+        Ok(guard)
+    }
+
+    fn release_stopped(&self) -> Result<(), String> {
+        let mut guard = self
+            .runtime
+            .lock()
+            .map_err(|_| "Failed to lock live server STT audio runtime.".to_string())?;
+        if guard
+            .as_ref()
+            .is_some_and(|runtime| runtime.generation != self.generation())
+        {
+            *guard = None;
+        }
+        Ok(())
+    }
+}
+
+pub fn on_capture_window_destroyed(label: &str) {
+    let Some(capture) = LiveCapture::for_window(label) else {
+        return;
+    };
+    // Invalidate before notifying the main window. Device shutdown can block,
+    // so release only the old streams on a worker, even if a new session starts.
+    capture.invalidate();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = capture.release_stopped() {
+            log::warn!("Failed to release live audio after window close: {}", err);
+        }
+    });
 }
 
 fn push_server_stt_live_samples(
@@ -933,6 +1004,7 @@ fn build_server_stt_live_capture_track(
 }
 
 fn start_server_stt_live_capture_runtime(
+    generation: usize,
     microphone_device_id: Option<String>,
     system_audio_device_id: Option<String>,
 ) -> Result<ServerSttLiveCaptureRuntime, String> {
@@ -1052,6 +1124,7 @@ fn start_server_stt_live_capture_runtime(
     }
 
     Ok(ServerSttLiveCaptureRuntime {
+        generation,
         microphone_device_id,
         system_audio_device_id,
         microphone,
@@ -1147,6 +1220,8 @@ fn read_server_stt_live_capture_track(
 
 fn capture_server_stt_chunk_blocking(
     app: &tauri::AppHandle,
+    capture: &LiveCapture,
+    generation: usize,
     microphone_device_id: Option<String>,
     system_audio_device_id: Option<String>,
     duration_ms: u32,
@@ -1167,19 +1242,19 @@ fn capture_server_stt_chunk_blocking(
         .unwrap_or_default();
 
     {
-        let cell = server_stt_live_capture_runtime_cell();
-        let mut guard = cell
-            .lock()
-            .map_err(|_| "Failed to lock live server STT audio runtime.".to_string())?;
+        let mut guard = capture.lock_for_chunk(generation)?;
         let rebuild = guard
             .as_ref()
             .map(|runtime| {
-                runtime.microphone_device_id != microphone_device_id
+                runtime.generation != generation
+                    || runtime.microphone_device_id != microphone_device_id
                     || runtime.system_audio_device_id != system_audio_device_id
             })
             .unwrap_or(true);
         if rebuild {
+            *guard = None;
             *guard = Some(start_server_stt_live_capture_runtime(
+                generation,
                 microphone_device_id.clone(),
                 system_audio_device_id.clone(),
             )?);
@@ -1191,10 +1266,7 @@ fn capture_server_stt_chunk_blocking(
     // than the background stream so words reach the input field quickly.
     std::thread::sleep(Duration::from_millis(duration_ms as u64));
 
-    let cell = server_stt_live_capture_runtime_cell();
-    let mut guard = cell
-        .lock()
-        .map_err(|_| "Failed to lock live server STT audio runtime.".to_string())?;
+    let mut guard = capture.lock_for_chunk(generation)?;
     let runtime = guard
         .as_mut()
         .ok_or_else(|| "Live server STT audio runtime is not started.".to_string())?;
@@ -1225,15 +1297,6 @@ fn capture_server_stt_chunk_blocking(
         system_audio,
         captured_at_unix_ms,
     })
-}
-
-fn stop_server_stt_live_capture_runtime() -> Result<(), String> {
-    let cell = server_stt_live_capture_runtime_cell();
-    let mut guard = cell
-        .lock()
-        .map_err(|_| "Failed to lock live server STT audio runtime.".to_string())?;
-    *guard = None;
-    Ok(())
 }
 
 fn build_pcm16_mono_wav_bytes(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
@@ -1267,9 +1330,36 @@ fn build_pcm16_mono_wav_bytes(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod audio_recording_tests {
     use super::{
-        audio_has_productive_signal, audio_peak_abs_i16, audio_rms_i16,
-        build_pcm16_mono_wav_bytes, condition_server_stt_mic_chunk,
+        audio_has_productive_signal, audio_peak_abs_i16, audio_rms_i16, build_pcm16_mono_wav_bytes,
+        condition_server_stt_mic_chunk, LiveCapture, ServerSttLiveCaptureRuntime,
     };
+
+    #[test]
+    fn stopped_capture_rejects_old_chunks_and_preserves_a_quick_restart() {
+        let capture = LiveCapture::new();
+        let old = capture.generation();
+        capture.invalidate();
+        assert!(capture.lock_for_chunk(old).is_err());
+
+        // The next interview can start before the old window's cleanup worker runs.
+        let new = capture.generation();
+        *capture.lock_for_chunk(new).unwrap() = Some(ServerSttLiveCaptureRuntime {
+            generation: new,
+            microphone_device_id: None,
+            system_audio_device_id: None,
+            microphone: None,
+            microphone_detail: String::new(),
+            system_audio: None,
+            system_audio_detail: String::new(),
+        });
+        capture.release_stopped().unwrap();
+        assert!(capture.lock_for_chunk(old).is_err());
+        assert!(capture.lock_for_chunk(new).unwrap().is_some());
+
+        capture.invalidate();
+        capture.release_stopped().unwrap();
+        assert!(capture.runtime.lock().unwrap().is_none());
+    }
 
     const DRIVE_VIDEO_AUDIO_FIXTURES: &[(&str, &[u8])] = &[
         (
@@ -1329,7 +1419,11 @@ mod audio_recording_tests {
                 b"fmt " => {
                     assert!(chunk_len >= 16, "fmt chunk is too short");
                     assert_eq!(read_u16_le(bytes, payload_offset), 1, "expected PCM wav");
-                    assert_eq!(read_u16_le(bytes, payload_offset + 2), 1, "expected mono wav");
+                    assert_eq!(
+                        read_u16_le(bytes, payload_offset + 2),
+                        1,
+                        "expected mono wav"
+                    );
                     sample_rate = Some(read_u32_le(bytes, payload_offset + 4));
                     assert_eq!(
                         read_u16_le(bytes, payload_offset + 14),
@@ -2899,8 +2993,14 @@ fn to_server_stt_chunk_track(
 #[tauri::command]
 pub async fn capture_server_stt_chunk(
     app: tauri::AppHandle,
+    window: tauri::Window,
     request: Option<ServerSttChunkCaptureRequest>,
 ) -> Result<ServerSttChunkCaptureResult, String> {
+    let capture = LiveCapture::for_window(window.label()).ok_or("Unknown live audio window.")?;
+    let generation = capture.generation();
+    if app.get_webview_window(window.label()).is_none() {
+        return Err("Live audio window has closed.".to_string());
+    }
     if stt_runtime::is_global_session_running() || vosk_stt_runtime::is_global_session_running() {
         return Err(
             "Stop active local speech session before server audio streaming capture.".to_string(),
@@ -2919,6 +3019,8 @@ pub async fn capture_server_stt_chunk(
     let capture_task = tauri::async_runtime::spawn_blocking(move || {
         capture_server_stt_chunk_blocking(
             &app_handle,
+            capture,
+            generation,
             microphone_device_id,
             system_audio_device_id,
             duration_ms,
@@ -3008,8 +3110,10 @@ pub async fn capture_server_stt_chunk(
 }
 
 #[tauri::command]
-pub fn stop_server_stt_live_capture() -> Result<(), String> {
-    stop_server_stt_live_capture_runtime()
+pub fn stop_server_stt_live_capture(window: tauri::Window) -> Result<(), String> {
+    let capture = LiveCapture::for_window(window.label()).ok_or("Unknown live audio window.")?;
+    capture.invalidate();
+    capture.release_stopped()
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

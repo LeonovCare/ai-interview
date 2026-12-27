@@ -620,7 +620,7 @@ impl SttSession {
                 }
 
                 match spawn_recognition_worker(
-                    app,
+                    app.clone(),
                     running.clone(),
                     model_path.clone(),
                     language.clone(),
