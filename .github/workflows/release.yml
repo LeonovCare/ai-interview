@@ -1,25 +1,25 @@
 name: release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
 
 jobs:
   release-windows:
+    if: github.ref == 'refs/heads/main' && github.actor == vars.PRODUCTION_OPERATOR && github.triggering_actor == vars.PRODUCTION_OPERATOR
+    environment: production
     runs-on: windows-latest
     permissions:
       contents: write
 
-    env:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      TAURI_UPDATER_ENDPOINT: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -33,7 +33,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build and publish Tauri release
+      - name: Build and upload Windows bundles to the draft
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -44,7 +44,8 @@ jobs:
           tagName: v__VERSION__
           releaseName: AI Interview v__VERSION__
           releaseBody: Automatically published AI Interview release.
-          releaseDraft: false
+          releaseCommitish: ${{ github.sha }}
+          releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
@@ -52,10 +53,10 @@ jobs:
   release-macos:
     # Runs after the Windows job and one target at a time: tauri-action merges
     # each platform into the release's latest.json, and concurrent writers can
-    # drop each other's entries. `!cancelled()` keeps macOS going even if the
-    # Windows job fails.
+    # drop each other's entries. Publish the draft after checking all targets.
     needs: release-windows
-    if: ${{ !cancelled() }}
+    if: github.ref == 'refs/heads/main' && github.actor == vars.PRODUCTION_OPERATOR && github.triggering_actor == vars.PRODUCTION_OPERATOR
+    environment: production
     runs-on: macos-latest
     timeout-minutes: 90
     permissions:
@@ -71,14 +72,11 @@ jobs:
           # Intel: cross-compiled on the same runner.
           - target: x86_64-apple-darwin
 
-    env:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      TAURI_UPDATER_ENDPOINT: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -94,7 +92,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build and publish Tauri release
+      - name: Build and upload macOS bundles to the draft
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -106,7 +104,8 @@ jobs:
           tagName: v__VERSION__
           releaseName: AI Interview v__VERSION__
           releaseBody: Automatically published AI Interview release.
-          releaseDraft: false
+          releaseCommitish: ${{ github.sha }}
+          releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
