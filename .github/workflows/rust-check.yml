@@ -51,18 +51,21 @@ jobs:
         run: cargo check
 
       # cargo check alone misses Tauri's deployment target and native linking.
-      - name: Check macOS release builds when packaging changes
+      - name: Check macOS release builds when packaging or native dependencies change
         if: runner.os == 'macOS' && github.event_name == 'pull_request'
         working-directory: .
         env:
           GGML_NATIVE: "OFF"
         run: |
           if git diff --quiet HEAD^ HEAD -- .github/workflows/{rust-check,release}.yml \
-            src-tauri/{tauri.conf.json,tauri.macos.conf.json,Info.plist,build.rs}; then
+            src-tauri/{tauri.conf.json,tauri.macos.conf.json,Info.plist,build.rs,Cargo.toml,Cargo.lock}; then
             exit 0
           fi
           plutil -lint src-tauri/Info.plist
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             npm run tauri -- build --target "$target" --no-bundle
+            # whisper-rs-sys forwards GGML_* variables to CMake. Verify the actual setting.
+            find "src-tauri/target/$target/release/build" -path '*whisper-rs-sys*/out/build/CMakeCache.txt' \
+              -exec grep -h '^GGML_NATIVE:' {} + | grep -Ex 'GGML_NATIVE:[^=]+=OFF'
           done
