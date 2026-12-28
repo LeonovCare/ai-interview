@@ -9,6 +9,16 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
 
+    if target_os == "macos" {
+        println!("cargo:rerun-if-changed=src/ocr_macos.m");
+        cc::Build::new()
+            .file("src/ocr_macos.m")
+            .flag("-fobjc-arc")
+            .compile("interview_ocr");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=Vision");
+    }
+
     if let Some(staged_dir) = stage_vosk_runtime_libs(&manifest_dir, &target_os) {
         println!("cargo:rustc-link-search=native={}", staged_dir.display());
 

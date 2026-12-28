@@ -2,21 +2,24 @@
 //! Input: base64-encoded image (PNG/JPEG). Output: recognized text.
 
 use base64::Engine;
-use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+#[cfg(target_os = "windows")]
+use std::{fs, path::PathBuf, process::Command};
+#[cfg(target_os = "windows")]
 use uuid::Uuid;
 
+#[cfg(target_os = "windows")]
 struct TempFileCleanup {
     path: PathBuf,
 }
 
+#[cfg(target_os = "windows")]
 impl TempFileCleanup {
     fn new(path: PathBuf) -> Self {
         Self { path }
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for TempFileCleanup {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -44,80 +47,35 @@ pub fn ocr_image_base64(
 
 #[cfg(target_os = "macos")]
 fn ocr_macos(image_base64: String, language_hint: Option<String>) -> Result<String, String> {
-    let image_path = write_temp_image(&image_base64)?;
-    let _image_cleanup = TempFileCleanup::new(image_path.clone());
-    let language = normalize_language_hint(language_hint.as_deref());
-    let script = r#"
-import Foundation
-import Vision
-import AppKit
+    use std::ffi::{c_char, CStr, CString};
 
-let args = CommandLine.arguments
-guard args.count >= 2 else {
-  fputs("Missing image path argument\n", stderr)
-  exit(2)
-}
-
-let imagePath = args[1]
-let language = args.count >= 3 ? args[2] : "auto"
-
-guard let image = NSImage(contentsOfFile: imagePath),
-      let tiff = image.tiffRepresentation,
-      let rep = NSBitmapImageRep(data: tiff),
-      let cgImage = rep.cgImage else {
-  fputs("Failed to decode image for Vision OCR\n", stderr)
-  exit(3)
-}
-
-let request = VNRecognizeTextRequest()
-request.recognitionLevel = .accurate
-request.usesLanguageCorrection = true
-if language != "auto" && !language.isEmpty {
-  request.recognitionLanguages = [language]
-}
-
-let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-do {
-  try handler.perform([request])
-  let text = (request.results ?? [])
-    .compactMap { ($0 as? VNRecognizedTextObservation)?.topCandidates(1).first?.string }
-    .joined(separator: "\n")
-  print(text)
-} catch {
-  fputs("Vision OCR request failed: \(error)\n", stderr)
-  exit(4)
-}
-"#;
-
-    let mut child = Command::new("swift")
-        .arg("-")
-        .arg(&image_path)
-        .arg(&language)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to launch swift for OCR: {}", e))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| format!("Failed to write OCR swift script: {}", e))?;
+    extern "C" {
+        fn interview_recognize_text(
+            bytes: *const u8,
+            length: usize,
+            language: *const c_char,
+        ) -> *mut c_char;
+        fn interview_release_text(text: *mut c_char);
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed to run swift OCR process: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("macOS Vision OCR failed: {}", stderr.trim()));
+    let image = decode_image_payload(&image_base64)?;
+    let language = CString::new(normalize_language_hint(language_hint.as_deref()))
+        .map_err(|_| "Invalid OCR language".to_string())?;
+    // SAFETY: both arguments live for the entire synchronous call. Vision copies
+    // the bytes and returns either a null pointer or an owned C string.
+    let result =
+        unsafe { interview_recognize_text(image.as_ptr(), image.len(), language.as_ptr()) };
+    if result.is_null() {
+        return Err("macOS Vision OCR failed.".into());
     }
-
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // SAFETY: copy the NUL-terminated result before calling its matching deallocator.
+    let text = unsafe {
+        let text = CStr::from_ptr(result).to_string_lossy().trim().to_owned();
+        interview_release_text(result);
+        text
+    };
     if text.is_empty() {
-        Err("macOS Vision OCR returned empty text.".to_string())
+        Err("macOS Vision OCR returned empty text.".into())
     } else {
         Ok(text)
     }
@@ -161,6 +119,7 @@ fn ocr_windows(image_base64: String, language_hint: Option<String>) -> Result<St
     }
 }
 
+#[cfg(target_os = "windows")]
 fn write_temp_image(image_base64: &str) -> Result<PathBuf, String> {
     let bytes = decode_image_payload(image_base64)?;
     let ext = detect_image_extension(&bytes);
@@ -185,6 +144,7 @@ fn decode_image_payload(image_base64: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+#[cfg(target_os = "windows")]
 fn detect_image_extension(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         "png"
@@ -211,42 +171,81 @@ param(
   [Parameter(Mandatory=$false)][string]$LanguageHint = "auto"
 )
 
+$ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 [void][Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+[void][Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
 [void][Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType=WindowsRuntime]
 [void][Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
 [void][Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+[void][Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime]
 [void][Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
 
-$file = [Windows.Storage.StorageFile]::GetFileFromPathAsync($ImagePath).GetAwaiter().GetResult()
-$stream = $file.OpenAsync([Windows.Storage.FileAccessMode]::Read).GetAwaiter().GetResult()
-$decoder = [Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream).GetAwaiter().GetResult()
-$bitmap = $decoder.GetSoftwareBitmapAsync().GetAwaiter().GetResult()
+# Windows PowerShell projects IAsyncOperation<T> as a COM object. Convert each
+# operation to a typed .NET Task before waiting for its result.
+$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq "AsTask" -and $_.IsGenericMethodDefinition -and
+  $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+} | Select-Object -First 1
+function Wait-InterviewOcrOperation($Operation, [Type]$ResultType) {
+  $task = $asTask.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
+  return $task.GetAwaiter().GetResult()
+}
 
-if ($LanguageHint -and $LanguageHint -ne "auto") {
-  $lang = [Windows.Globalization.Language]::new($LanguageHint)
-  if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) {
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
-  } else {
+$file = Wait-InterviewOcrOperation ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImagePath)) ([Windows.Storage.StorageFile])
+$stream = Wait-InterviewOcrOperation ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$bitmap = $null
+try {
+  $decoder = Wait-InterviewOcrOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+  $bitmap = Wait-InterviewOcrOperation ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  $engine = $null
+  if ($LanguageHint -and $LanguageHint -ne "auto") {
+    $lang = [Windows.Globalization.Language]::new($LanguageHint)
+    if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) {
+      $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+    }
+  }
+  if ($null -eq $engine) {
     $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
   }
-} else {
-  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if ($null -eq $engine) {
+    throw "Failed to create OCR engine."
+  }
+  $result = Wait-InterviewOcrOperation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+  [Console]::Write($result.Text)
+} finally {
+  if ($null -ne $bitmap) { $bitmap.Dispose() }
+  $stream.Dispose()
 }
-
-if ($null -eq $engine) {
-  throw "Failed to create OCR engine."
-}
-
-$result = $engine.RecognizeAsync($bitmap).GetAwaiter().GetResult()
-if ($null -eq $result) {
-  throw "OCR result is null."
-}
-
-Write-Output $result.Text
 "#;
 
     let path = std::env::temp_dir().join(format!("ai-interview-ocr-{}.ps1", Uuid::new_v4()));
     fs::write(&path, script).map_err(|e| format!("Failed to write temporary OCR script: {}", e))?;
     Ok(path)
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_an_empty_payload() {
+        assert!(ocr_image_base64(String::new(), None).is_err());
+    }
+
+    #[test]
+    fn recognizes_a_synthetic_query() {
+        // Exercise the real OS engine and subprocess/FFI boundary with a text-only fixture.
+        let image = include_bytes!("../tests/fixtures/ocr-query.png");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(image);
+        let text = ocr_image_base64(encoded, Some("en-US".to_string())).unwrap();
+        assert_eq!(
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase(),
+            "how to read a query plan"
+        );
+    }
 }
