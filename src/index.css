@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant short-window (@media (max-height: 480px));
+
 @theme {
   /* ---- Light content surfaces with real depth ------------------------- */
   --color-bg-primary: #eceef3;

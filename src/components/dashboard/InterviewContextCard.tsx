@@ -9,9 +9,8 @@ import {
   extractContextFileText,
   maxBytesForKind,
 } from "@/lib/contextFileText";
+import { CONTEXT_FILE_MAX_COUNT } from "@/lib/interviewContext";
 import type { ContextFile } from "@/lib/types";
-
-const CONTEXT_FILE_MAX_COUNT = 10;
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} Б`;

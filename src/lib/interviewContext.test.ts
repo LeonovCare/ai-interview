@@ -55,4 +55,76 @@ describe("buildAssistantContext", () => {
     expect(context).toContain("[...обрезано]");
     expect(context).toContain("Файл «small.txt»:\nкороткий файл");
   });
+
+  it("uses space left over by a short job description for the résumé", () => {
+    const context = buildAssistantContext({
+      topic: "Backend",
+      files: [
+        makeFile("resume.txt", "x".repeat(4900) + "Reduced p99 latency by 30%"),
+        makeFile("role.txt", "Database engineer"),
+      ],
+    });
+
+    expect(context).toContain("Reduced p99 latency by 30%");
+    expect(context).not.toContain("[...обрезано]");
+    expect(context.indexOf("resume.txt")).toBeLessThan(context.indexOf("role.txt"));
+  });
+
+  it("keeps each source within the server limit even with a long topic and 10 files", () => {
+    const context = buildAssistantContext({
+      topic: "Topic " + "📝".repeat(4000),
+      files: Array.from({ length: 10 }, (_, i) =>
+        makeFile(`${i}-${"🚀".repeat(90)}.txt`, `Fact ${i} ${"💡".repeat(2000)}`),
+      ),
+      followUp: {
+        question: "Index types? " + "📝".repeat(4000),
+        answer: "B-tree " + "📝".repeat(4000),
+      },
+    });
+
+    expect(context.length).toBeLessThanOrEqual(ASSISTANT_CONTEXT_MAX_CHARS);
+    expect(context).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(context).toContain("Topic");
+    for (let i = 0; i < 10; i++) expect(context).toContain(`Fact ${i} `);
+    expect(context).toContain("Index types?");
+    expect(context).toContain("B-tree");
+  });
+
+  it("budgets for FormData line endings so the final selected turn reaches the server", () => {
+    const context = buildAssistantContext({
+      transport: "multipart",
+      topic: "Observability\nMetrics",
+      files: [
+        makeFile("long\nname.txt", "line\nmore\rdata\r\n".repeat(800)),
+        makeFile("role.txt", "Performance engineering"),
+      ],
+      followUp: { question: "Why?\nWhen?", answer: "Throughput matters." },
+    });
+    const wireText = context.replace(/\r\n?|\n/g, "\r\n");
+    expect(wireText.length).toBeLessThanOrEqual(ASSISTANT_CONTEXT_MAX_CHARS);
+    expect(wireText).toContain("Performance engineering");
+    expect(wireText).toContain("Why?\r\nWhen?");
+    expect(wireText.endsWith("Throughput matters.")).toBe(true);
+  });
+
+  it("includes only the selected answer when the previous question was spoken", () => {
+    const context = buildAssistantContext({
+      topic: "",
+      files: [],
+      followUp: { question: "", answer: "  Try an index.  " },
+    });
+
+    expect(context).toBe("Previous answer (reference only):\nTry an index.");
+  });
+
+  it("leaves the full budget for a long answer when there is no other background", () => {
+    const context = buildAssistantContext({
+      topic: "",
+      files: [],
+      followUp: { question: "", answer: "x".repeat(10000) },
+    });
+
+    expect(context).toHaveLength(ASSISTANT_CONTEXT_MAX_CHARS);
+    expect(context).toMatch(/\[\.\.\.обрезано\]$/);
+  });
 });
