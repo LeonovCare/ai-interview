@@ -4,7 +4,7 @@ import { InterviewOverlay } from "@/pages/InterviewOverlay";
 import { useSessionStore } from "@/stores/session";
 import { useSettingsStore } from "@/stores/settings";
 import { useLicenseStore } from "@/stores/license";
-import { requestProxyHint } from "@/lib/proxy";
+import { requestProxyHint, submitAiFeedback } from "@/lib/proxy";
 import { probeAudioDevices } from "@/lib/tauri";
 
 const capture = vi.hoisted(() => ({ empty: false, quiet: false, count: 0 }));
@@ -14,6 +14,7 @@ vi.mock("@/lib/diagnostics", () => ({ logInfo: vi.fn(), logWarn: vi.fn(), logErr
 vi.mock("@/lib/proxy", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/proxy")>(),
   requestProxyHint: vi.fn(),
+  submitAiFeedback: vi.fn(),
 }));
 vi.mock("@/lib/tauri", () => {
   const track = { available: true, rms: 150, peak_abs: 800, wav_base64: "AA==", detail: "ok" };
@@ -65,14 +66,29 @@ const session = useSessionStore.getState;
 const voiceButton = () => screen.getByRole("button", { name: "Голосовой вопрос" });
 const tailButton = () => screen.getByRole("button", { name: "Отправить последние секунды" });
 const question = () => screen.getByRole("textbox", { name: "Вопрос" });
+const action = (name: string) => screen.getByRole("button", { name });
+
+async function ask(text: string, output: string) {
+  vi.mocked(requestProxyHint).mockResolvedValueOnce({
+    hintId: crypto.randomUUID(), taskType: "TEXT", question: text, output,
+  });
+  fireEvent.change(question(), { target: { value: text } });
+  fireEvent.keyDown(question(), { key: "Enter" });
+  expect(await screen.findByText(output)).toBeVisible();
+  return vi.mocked(requestProxyHint).mock.calls.at(-1)![0];
+}
 
 describe("interview hint lifecycle", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     Object.assign(capture, { empty: false, quiet: false, count: 0 });
     vi.stubGlobal("WebSocket", TestSocket);
+    vi.stubGlobal("__APP_VERSION__", "test");
     Element.prototype.scrollIntoView = vi.fn();
-    useSettingsStore.setState({ apiKey: "test", appLanguage: "ru", audioHintWindowSeconds: 10 });
+    useSettingsStore.setState({
+      apiKey: "test", appLanguage: "ru", primaryLanguage: "ru-RU", audioHintWindowSeconds: 10,
+      interviewContext: "", contextFiles: [],
+    });
     useLicenseStore.setState({ authStatus: "active" });
     session().startSession();
     render(<InterviewOverlay />);
@@ -206,6 +222,142 @@ describe("interview hint lifecycle", () => {
     expect(requestProxyHint).toHaveBeenCalledOnce();
     expect(requestProxyHint).toHaveBeenCalledWith(expect.objectContaining({ question: "question" }));
     expect(session().llmRequestCount).toBe(1);
+  });
+
+  it("sends only the selected turn as background and starts the next question fresh", async () => {
+    act(() => { useSettingsStore.setState({ interviewContext: "PostgreSQL" }); });
+    await ask("When to add an index?", "Use a B-tree.");
+    fireEvent.click(action("Уточнить"));
+    expect(question()).toHaveFocus();
+    expect(requestProxyHint).toHaveBeenCalledOnce();
+    const followUp = await ask("When does it fail?", "On a tiny table.");
+    expect(followUp.question).toBe("When does it fail?");
+    expect(followUp.context).toContain("PostgreSQL");
+    expect(followUp.context).toContain("When to add an index?");
+    expect(followUp.context).toContain("Use a B-tree.");
+    fireEvent.click(action("Уточнить"));
+    const next = await ask("Why?", "A scan is cheaper.");
+    expect(next.context).toContain("On a tiny table.");
+    expect(next.context).not.toContain("Use a B-tree.");
+    const fresh = await ask("What is a lock?", "A way to coordinate access.");
+    expect(fresh.context).toBe("Тема и стек:\r\nPostgreSQL");
+  });
+
+  it("offers editable presets for voice hints without spending quota or replacing a draft", async () => {
+    fireEvent.click(tailButton());
+    act(() => TestSocket.current.emit({ type: "hint", output: "voice answer" }));
+    fireEvent.click(action("Короче"));
+    expect(question()).toHaveValue("Ответь в двух фразах.");
+    fireEvent.click(action("Пример"));
+    expect(question()).toHaveValue("Приведи пример из практики.");
+    expect(requestProxyHint).not.toHaveBeenCalled();
+    expect(session().audioHintsUsed).toBe(1);
+    fireEvent.change(question(), { target: { value: "My example" } });
+    expect(action("Короче")).toBeDisabled();
+    fireEvent.click(action("Убрать связь с ответом"));
+    expect(question()).toHaveValue("My example");
+    fireEvent.click(action("Уточнить"));
+    expect(question()).toHaveValue("My example");
+    const followUp = await ask("My example", "A practical example.");
+    expect(followUp.context).toContain("voice answer");
+  });
+
+  it("does not reattach the previous clipboard image or its OCR text", async () => {
+    fireEvent.paste(question(), { clipboardData: { items: [
+      { kind: "file", type: "image/png", getAsFile: () => new Blob(["image"]) },
+    ] } });
+    await screen.findByAltText("Изображение из буфера обмена");
+    const first = await ask("debug", "Try a null check.");
+    expect(first.question).toContain("example code");
+    fireEvent.click(action("Уточнить"));
+    const next = await ask("Where?", "On line two.");
+    expect(next.context).toContain("debug");
+    expect(next.context).toContain("Try a null check.");
+    expect(next.context).not.toContain("example code");
+    expect(next.imageBase64Png).toBeUndefined();
+    expect(session().uploadsUsed).toBe(1);
+  });
+
+  it("restores the answer and association after a failure so F8 can retry", async () => {
+    await ask("How?", "Use a queue.");
+    fireEvent.click(action("Короче"));
+    vi.mocked(requestProxyHint).mockRejectedValueOnce(new Error("Offline"));
+    fireEvent.keyDown(window, { key: "F8" });
+    await screen.findByRole("alert");
+    expect(screen.getByRole("status")).toHaveTextContent("Use a queue.");
+    expect(question()).toHaveValue("Ответь в двух фразах.");
+    expect(action("Убрать связь с ответом")).toBeEnabled();
+    expect(session().llmResponses).toHaveLength(1);
+    vi.mocked(requestProxyHint).mockResolvedValueOnce({
+      hintId: "retry", taskType: "TEXT", question: "", output: "Retry worked.",
+    });
+    fireEvent.keyDown(window, { key: "F8" });
+    expect(await screen.findByText("Retry worked.")).toBeVisible();
+    const [, failed, retry] = vi.mocked(requestProxyHint).mock.calls;
+    expect(failed[0].context).toContain("Use a queue.");
+    expect(retry[0].context).toEqual(failed[0].context);
+    expect(session().llmLatencies).toHaveLength(2);
+  });
+
+  it("uses the selected turn for one voice hint, including after a failed attempt", async () => {
+    await ask("Why cache?", "Reduce latency.");
+    fireEvent.click(action("Уточнить"));
+    const socket = TestSocket.current;
+    const contexts = () => socket.send.mock.calls
+      .map(([message]) => JSON.parse(message))
+      .filter((message) => message.type === "hint.audio")
+      .map((message) => message.context);
+    fireEvent.click(tailButton());
+    expect(contexts()[0]).toContain("Reduce latency.");
+    act(() => socket.emit({ type: "error", message: "No audio" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Reduce latency.");
+    fireEvent.click(tailButton());
+    expect(contexts()[1]).toBe(contexts()[0]);
+    act(() => socket.emit({ type: "hint", output: "Use a TTL." }));
+    fireEvent.click(tailButton());
+    expect(contexts()[2]).toBe("");
+    act(() => socket.emit({ type: "hint", output: "Other answer." }));
+  });
+
+  it("detaches on Escape, and never attaches a stale hint to a newer draft", async () => {
+    await ask("How?", "Try a retry.");
+    fireEvent.click(action("Уточнить"));
+    fireEvent.change(question(), { target: { value: "Second" } });
+    fireEvent.keyDown(question(), { key: "Escape" });
+    expect(question()).toHaveValue("Second");
+    expect((await ask("Second", "Second result.")).context).toBe("");
+    fireEvent.click(action("Пример"));
+    vi.mocked(requestProxyHint).mockRejectedValueOnce(new Error("Offline"));
+    fireEvent.keyDown(question(), { key: "Enter" });
+    fireEvent.change(question(), { target: { value: "New draft" } });
+    await screen.findByRole("alert");
+    expect(question()).toHaveValue("New draft");
+    expect((await ask("New draft", "Third result.")).context).toBe("");
+  });
+
+  it("does not restore a failed preset after the new draft was deliberately cleared", async () => {
+    await ask("How?", "Use a queue.");
+    fireEvent.click(action("Короче"));
+    vi.mocked(requestProxyHint).mockRejectedValueOnce(new Error("Offline"));
+    fireEvent.keyDown(question(), { key: "Enter" });
+    fireEvent.change(question(), { target: { value: "New draft" } });
+    fireEvent.click(action("Очистить вопрос"));
+    await screen.findByRole("alert");
+    expect(question()).toHaveValue("");
+    expect(screen.queryByRole("button", { name: "Убрать связь с ответом" })).toBeNull();
+  });
+
+  it("keeps feedback tied to the answer if the follow-up fails while rating it", async () => {
+    await ask("Explain", "Initial answer.");
+    vi.mocked(submitAiFeedback).mockResolvedValueOnce({ отзываId: "review-1", createdAt: "now" });
+    fireEvent.click(action("Хорошо"));
+    fireEvent.click(action("Пример"));
+    vi.mocked(requestProxyHint).mockRejectedValueOnce(new Error("Offline"));
+    fireEvent.keyDown(question(), { key: "Enter" });
+    await screen.findByRole("alert");
+    expect(screen.getByText(/review-1/)).toBeVisible();
+    await ask("Retry", "Second answer.");
+    expect(screen.queryByText(/review-1/)).toBeNull();
   });
 
   it("releases the request on timeout and excludes the failure from latency and history", async () => {

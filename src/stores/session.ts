@@ -201,10 +201,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const current = s.lastLlmResponse;
       if (!current?.isStreaming || (result && current.id !== result.id)) return s;
       if (result && !result.text) {
+        const completed = s.llmResponses.filter((item) => item.id !== result.id);
         return {
           isLlmLoading: false,
-          lastLlmResponse: null,
-          llmResponses: s.llmResponses.filter((item) => item.id !== result.id),
+          lastLlmResponse: completed.at(-1) ?? null,
+          llmResponses: completed,
         };
       }
 

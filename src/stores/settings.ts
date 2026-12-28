@@ -17,9 +17,7 @@ import type {
   SttModelVariant,
   Provider,
 } from "@/lib/types";
-import {
-  normalizePrimaryLanguage,
-} from "@/lib/languages";
+import { APP_LANGUAGE_OPTIONS, normalizePrimaryLanguage } from "@/lib/languages";
 import { normalizeHotkeyKeys } from "@/lib/hotkeys";
 import { PROXY_BASE_URL } from "@/lib/proxy";
 import {
@@ -445,8 +443,16 @@ export const useSettingsStore = create<SettingsState>()(
         state.baseUrlPreset = "custom";
         state.provider = "custom";
         state.customBaseUrl = PROXY_BASE_URL;
-        state.primaryLanguage = defaultPrimaryLanguage;
-        state.secondaryLanguage = "none";
+        // The detached overlay hydrates separately from the settings window.
+        if (!APP_LANGUAGE_OPTIONS.some(({ code }) => code === state.primaryLanguage)) {
+          state.primaryLanguage = defaultPrimaryLanguage;
+        }
+        if (
+          state.secondaryLanguage === state.primaryLanguage ||
+          !APP_LANGUAGE_OPTIONS.some(({ code }) => code === state.secondaryLanguage)
+        ) {
+          state.secondaryLanguage = "none";
+        }
         const rawAppLanguage = (state as unknown as { appLanguage?: unknown }).appLanguage;
         state.appLanguage = rawAppLanguage === "en" ? "en" : "ru";
 
