@@ -50,6 +50,10 @@ jobs:
       - name: Cargo check
         run: cargo check
 
+      - name: Recognize a synthetic screenshot with Apple Vision
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        run: cargo test --locked --lib ocr::tests
+
       # cargo check alone misses Tauri's deployment target and native linking.
       - name: Check macOS release builds when packaging or native dependencies change
         if: runner.os == 'macOS' && github.event_name == 'pull_request'
