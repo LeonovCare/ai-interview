@@ -15,6 +15,7 @@ import { ReadinessPage } from "@/pages/ReadinessPage";
 import { CabinetPage } from "@/pages/CabinetPage";
 import { SupportPage } from "@/pages/SupportPage";
 import { SettingsPage } from "@/pages/SettingsPage";
+import { PracticePage } from "@/pages/PracticePage";
 import { HistoryPage } from "@/pages/HistoryPage";
 import { InterviewOverlay } from "@/pages/InterviewOverlay";
 import { isTauri } from "@/lib/tauri";
@@ -723,6 +724,7 @@ export default function App() {
           {view === "support" && <SupportPage />}
           {view === "settings" && <SettingsPage />}
           {view === "history" && <HistoryPage />}
+          {view === "practice" && <PracticePage />}
           {view === "interview" && <InterviewOverlay mode="embedded" />}
         </div>
       </MainLayout>

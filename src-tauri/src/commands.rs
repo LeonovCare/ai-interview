@@ -3467,8 +3467,10 @@ pub fn get_system_audio_status(
 
 /// Runs platform-native OCR on a base64-encoded image (PNG/JPEG). Returns recognized text.
 #[tauri::command]
-pub fn ocr_image(image_base64: String, language_hint: Option<String>) -> Result<String, String> {
-    ocr::ocr_image_base64(image_base64, language_hint)
+pub async fn ocr_image(image_base64: String, language_hint: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || ocr::ocr_image_base64(image_base64, language_hint))
+        .await
+        .map_err(|_| "The local OCR task stopped unexpectedly.".to_string())?
 }
 
 #[tauri::command]

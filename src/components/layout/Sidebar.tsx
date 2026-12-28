@@ -1,5 +1,6 @@
 import {
   LayoutDashboard,
+  GraduationCap,
   ListChecks,
   LifeBuoy,
   Settings,
@@ -22,6 +23,7 @@ const navGroups: { label: string; items: NavItem[] }[] = [
     items: [
       { id: "dashboard", label: "Обзор", icon: LayoutDashboard },
       { id: "readiness", label: "Готовность", icon: ListChecks },
+      { id: "practice", label: "Тренировка", icon: GraduationCap },
     ],
   },
   {

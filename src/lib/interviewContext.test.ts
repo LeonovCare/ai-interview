@@ -21,6 +21,21 @@ describe("buildAssistantContext", () => {
     expect(buildAssistantContext({ topic: "   ", files: [] })).toBe("");
   });
 
+  it("selects relevant résumé passages and distinguishes job requirements from evidence", () => {
+    const context = buildAssistantContext({
+      topic: "Cloud", question: "How did you use Kafka?",
+      files: [
+        makeFile("CV.pdf", "Unrelated notes. ".repeat(700) + "\nBuilt a Kafka pipeline."),
+        { ...makeFile("resume.txt", "AWS required"), role: "vacancy" },
+      ],
+    });
+    expect(context).toContain("Candidate résumé");
+    expect(context).toContain("Built a Kafka pipeline.");
+    expect(context).toContain("Job requirements, not experience");
+    expect(context).toContain("AWS required");
+    expect(context.length).toBeLessThanOrEqual(6000);
+  });
+
   it("keeps the topic and names every file", () => {
     const context = buildAssistantContext({
       topic: "backend interview · concurrency",

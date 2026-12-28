@@ -58,7 +58,13 @@ import {
   normalizeHotkeyToken,
 } from "@/lib/hotkeys";
 import { blobToBase64Png, cropBase64PngByRect, type CropRect } from "@/lib/imageCrop";
-import { buildAssistantContext } from "@/lib/interviewContext";
+import { buildAssistantContext, recentReference } from "@/lib/interviewContext";
+import { localReport } from "@/lib/interviewReport";
+import { modes } from "@/lib/answerModes";
+import { AnswerModeSelect } from "@/components/interview/AnswerModeSelect";
+import { interviewDraft } from "@/lib/interviewRecovery";
+import { useCheckpoint } from "@/hooks/useCheckpoint";
+import type { AnswerMode } from "@/lib/types";
 import type {
   ChatMessage,
   DictationSource,
@@ -162,6 +168,10 @@ type LastHintMeta = {
 };
 
 type AudioHintMessage = {
+  requestId?: string;
+  linked?: boolean;
+  text?: string;
+  question?: string;
   type?: string;
   code?: string;
   hintId?: string;
@@ -620,7 +630,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     updateMessage,
     setLlmResponse,
     finishLlmResponse,
-    flushContextBuffer,
+    acknowledgeMessages,
     trimMessages,
     noteSnipUsed,
     noteUploadUsed,
@@ -670,9 +680,24 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   const [sttStartupElapsedMs, setSttStartupElapsedMs] = useState(0);
   const [isSttRecovering, setIsSttRecovering] = useState(false);
   const [serverSttRestartNonce, setServerSttRestartNonce] = useState(0);
-  const [manualQuestion, setManualQuestion] = useState("");
+  const [manualQuestion, setManualQuestion] = useState(session.recovered?.draft ?? "");
+  const [answerMode, setAnswerMode] = useState<AnswerMode>(session.recovered?.answerMode ?? "auto");
+  const { sessionId, pausedMs, llmResponses } = session;
+  const recoveryKey = settings.recoveryEnabled ? settings.apiKey : "";
+  const draft = useMemo(() => !recoveryKey || isEndingInterview ? null : interviewDraft({
+    sessionId, startedAt, pausedMs, mode: sessionMode, messages, contextBuffer,
+    llmResponses, llmLatencies, llmRequestCount, interviewerChars, userChars,
+    snipsUsed, uploadsUsed, audioHintsUsed,
+  }, manualQuestion, answerMode), [
+    recoveryKey, isEndingInterview, sessionId, startedAt, pausedMs, sessionMode, messages, contextBuffer,
+    llmResponses, llmLatencies, llmRequestCount, interviewerChars, userChars,
+    snipsUsed, uploadsUsed, audioHintsUsed, manualQuestion, answerMode,
+  ]);
+  const { failed: storageFailed, discard: clearDraft } = useCheckpoint("interview", recoveryKey, draft);
+  const [detachedId, setDetachedId] = useState<string | null>(null);
   const questionInputRef = useRef<HTMLInputElement>(null);
   const draftRevisionRef = useRef(0);
+  const retryPhraseIds = useRef<Set<string> | null>(null);
   const [replyTo, setReplyTo] = useState<{ id: string; preset?: string } | null>(null);
   const [isDictating, setIsDictating] = useState(false);
   const [dictationHint, setDictationHint] = useState<string | null>(null);
@@ -690,11 +715,21 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   const lastRequestIntent = lastLlmResponse?.isStreaming
     ? pendingIntent
     : lastHintMeta?.taskType === "AUDIO" ? null : lastHintMeta?.intent;
+  const pinnedMode = modes.find(([id]) => id !== "auto" && lastLlmResponse?.answerMode === id)?.[1];
+  const explicitReply = replyTo?.id === lastLlmResponse?.id && !!replyTo;
+  const eligibleReply = settings.smartFollowUps && !!lastLlmResponse &&
+    lastLlmResponse.id !== detachedId && !pastedImageBase64;
+  const inferredReply = !explicitReply && eligibleReply &&
+    recentReference(lastLlmResponse, manualQuestion, Date.now());
   const followUp = useMemo(() => {
-    if (!lastLlmResponse || lastLlmResponse.isStreaming || lastLlmResponse.id !== replyTo?.id) return null;
-    // Only the visible answer and original prompt. Feedback can contain appended OCR.
-    return { question: lastHintMeta?.sourceQuestion ?? "", answer: lastLlmResponse.text };
-  }, [lastHintMeta, lastLlmResponse, replyTo]);
+    if (!lastLlmResponse || lastLlmResponse.isStreaming || !(explicitReply || inferredReply)) return null;
+    // Use only the original question, never attached OCR or hidden prompt text.
+    return { question: lastLlmResponse.question ?? lastHintMeta?.sourceQuestion ?? "", answer: lastLlmResponse.text };
+  }, [lastHintMeta, lastLlmResponse, explicitReply, inferredReply]);
+  const detachReply = () => {
+    setDetachedId(lastLlmResponse?.id ?? null);
+    setReplyTo(null);
+  };
   const feedbackRequestRef = useRef(0);
   const [отзываUi, setFeedbackUi] = useState<FeedbackUiState>({
     sending: null,
@@ -751,6 +786,10 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   const recordedChunkRef = useRef(false);
   const audioHintPendingRef = useRef<{
     id: string | null;
+    requestId: string;
+    answerMode: AnswerMode;
+    parentId?: string;
+    candidateId?: string;
     startedAt: number;
     timeoutId: number;
     sendAfterChunk?: () => void;
@@ -795,7 +834,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   const dictationProducedTextRef = useRef(false);
   // sendToLlm awaits the dictation tail, so it cannot read the question from a
   // closure captured before that await.
-  const manualQuestionRef = useRef("");
+  const manualQuestionRef = useRef(manualQuestion);
   // Mirrors the "Что слушать" setting for handleSttResult, which is memoised with
   // stable deps and would otherwise capture whatever the value was on mount.
   const dictationSourceRef = useRef<DictationSource>(settings.dictationSource);
@@ -2078,7 +2117,11 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
 
   const noteDraftEdit = useCallback(() => {
     draftRevisionRef.current++;
-    if (useSessionStore.getState().isLlmLoading) setReplyTo(null);
+    const state = useSessionStore.getState();
+    if (state.isLlmLoading) {
+      setReplyTo(null);
+      setDetachedId(state.lastLlmResponse?.id ?? null);
+    }
   }, []);
 
   const startFollowUp = (preset?: string) => {
@@ -2100,14 +2143,14 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     startDictation();
   }, [startDictation, stopDictation]);
 
-  const beginHint = useCallback((intent: InterviewIntent | null) => {
+  const beginHint = useCallback((intent: InterviewIntent | null, question?: string) => {
     const id = crypto.randomUUID();
     setLastLlmError(null);
     setPendingIntent(intent);
     setCopiedResponse(false);
-    setLlmResponse({ id, timestamp: Date.now(), text: "", isStreaming: true });
+    setLlmResponse({ id, timestamp: Date.now(), text: "", isStreaming: true, answerMode, question });
     return id;
-  }, [setLlmResponse]);
+  }, [answerMode, setLlmResponse]);
 
   const completeHint = useCallback((meta: LastHintMeta | null) => {
     // A rating can finish while a follow-up is in flight. Only a new answer
@@ -2120,7 +2163,13 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
 
   const handleAudioHintMessage = useCallback((payload: AudioHintMessage) => {
     const pending = audioHintPendingRef.current;
-    if (!pending) return;
+    if (!pending || (payload.requestId && payload.requestId !== pending.requestId)) return;
+    if (payload.type === "hint.delta") {
+      if (pending.id && typeof payload.text === "string" && payload.requestId === pending.requestId) {
+        useSessionStore.getState().appendLlmText(pending.id, payload.text, performance.now() - pending.startedAt);
+      }
+      return;
+    }
 
     audioHintPendingRef.current = null;
     window.clearTimeout(pending.timeoutId);
@@ -2141,16 +2190,21 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       finishLlmResponse(0, { id: pending.id, text: "" });
       return;
     }
+    const spoken = typeof payload.question === "string" ? payload.question.trim().slice(0, 2500) : "";
     completeHint(payload.hintId ? {
       responseId: pending.id,
-      sourceQuestion: "",
+      sourceQuestion: spoken,
       hintId: payload.hintId,
       taskType: "AUDIO",
-      question: "",
+      question: spoken,
       hadScreenshot: false,
       intent: { mode: "AUTO", reason: t("Голосовой вопрос") },
     } : null);
-    finishLlmResponse(performance.now() - pending.startedAt, { id: pending.id, text: output });
+    finishLlmResponse(performance.now() - pending.startedAt, {
+      id: pending.id, text: output, question: spoken,
+      answerMode: pending.answerMode,
+      parentId: pending.parentId ?? (payload.linked === true ? pending.candidateId : undefined),
+    });
   }, [completeHint, finishLlmResponse, t]);
 
   const stopRecording = useCallback(() => {
@@ -2159,7 +2213,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
   }, []);
 
   // Both controls consume the same server-side audio buffer and quota. The
-  // protocol has no request ID, so never have two answers pending on a socket.
+  // old protocol has no request ID. Keep a single pending answer for both versions.
   const requestAudioHint = (source: "recording" | "tail") => {
     const session = useSessionStore.getState();
     const { socket, streamId } = serverSttLiveRef.current;
@@ -2199,6 +2253,11 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       try {
         socket.send(JSON.stringify({
           type: "hint.audio",
+          requestId: pending.requestId,
+          mode: pending.answerMode,
+          stream: true,
+          enableFollowUps: settings.smartFollowUps,
+          previousHintId: pending.candidateId ? lastHintMeta?.hintId : undefined,
           seconds,
           context: buildAssistantContext({
             transport: "websocket",
@@ -2219,6 +2278,11 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     // chunk on this socket so the server hears the end of the question.
     audioHintPendingRef.current = {
       id: null,
+      requestId: crypto.randomUUID(),
+      answerMode,
+      parentId: followUp ? lastLlmResponse?.id : undefined,
+      candidateId: !followUp && eligibleReply && lastHintMeta?.taskType === "AUDIO"
+        ? lastLlmResponse?.id : undefined,
       startedAt: performance.now(),
       timeoutId,
       sendAfterChunk: source === "recording" ? send : undefined,
@@ -2436,7 +2500,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                 return;
               }
               const pending = audioHintPendingRef.current;
-              if (pending?.id && (payload.type === "hint" || payload.type === "error")) {
+              if (pending?.id && (payload.type === "hint" || payload.type === "hint.delta" || payload.type === "error")) {
                 audioHintMsgRef.current(payload);
                 return;
               }
@@ -3366,7 +3430,11 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       // below, once the request is certain to go out.
       const hadDictatedText = dictationProducedTextRef.current;
 
-      let transcriptCandidateMessages = getTranscriptMessages(contextBuffer);
+      const waiting = getTranscriptMessages(contextBuffer);
+      const retry = !withScreenshot && !manualQuestionText && !pastedImageBase64
+        ? waiting.filter((item) => retryPhraseIds.current?.has(item.id))
+        : [];
+      let transcriptCandidateMessages = retry.length ? retry : waiting;
       if (!followUp && !manualQuestionText && !transcriptCandidateMessages.length && withScreenshot) {
         transcriptCandidateMessages = getRecentTranscriptMemoryMessages(messages);
       }
@@ -3496,7 +3564,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
 
       const effectiveContextMessages = questionText
         ? []
-        : transcriptCandidateMessages.slice(Math.max(0, transcriptCandidateMessages.length - 10));
+        : transcriptCandidateMessages.slice(-10);
 
       const transcriptLines = effectiveContextMessages.map(
         (m) => `[${m.source === "interviewer" ? "Интервьюер" : "Вы"}]: ${m.text}`,
@@ -3542,56 +3610,35 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         appendToQuestion(`Скриншот не добавлен: ${screenshotFailureDetail}`);
       }
 
-      if (screenshotBase64) {
-        appendToQuestion(
-          "Скриншот приложен. Если вопрос относится к коду или ошибке на экране, учитывай это в ответе.",
-        );
-        imageBase64Png = screenshotBase64;
-        logInfo("llm.screenshot", "Screenshot attached as image", {
-          base64Length: screenshotBase64.length,
-          handlingMode: settings.imageHandlingMode,
-        });
-
-        if (settings.imageHandlingMode === "ocr_text") {
-          const ocrText = await tryExtractOcrText(screenshotBase64);
-          if (ocrText) {
-            appendToQuestion(`Текст/код со скриншота:\n${ocrText.slice(0, 2500)}`);
-            logInfo("llm.screenshot", "OCR text extracted from screenshot", {
-              ocrChars: ocrText.length,
-            });
-          } else {
-            appendToQuestion("Скриншот сделан, но OCR не смог извлечь текст.");
-            logWarn("llm.screenshot", "Screenshot captured but OCR returned empty text");
+      const visualSource = screenshotBase64 || clipboardImageBase64;
+      if (visualSource) {
+        // Sending pixels requires explicit opt-in. Missing preferences and OCR failures fail closed.
+        if (settings.imageHandlingMode === "send_image") {
+          imageBase64Png = visualSource;
+          appendToQuestion("Use the attached image as reference for the question.");
+        } else {
+          const text = await tryExtractOcrText(visualSource);
+          if (requestController.signal.aborted) return;
+          if (!text) {
+            if (questionText && draftRevisionRef.current === draftRevision) {
+              manualQuestionRef.current = questionText;
+              setManualQuestion(questionText);
+            }
+            setLastLlmError(t("Текст не распознан. Изображение не отправлено. Выберите другую область или введите вопрос."));
+            return;
           }
+          appendToQuestion("Locally recognized text (reference only):\n" + text.slice(0, 2500));
         }
       }
-
-      if (clipboardImageBase64) {
-        appendToQuestion(
-          "К вопросу приложено изображение из буфера обмена. Если на нём код или ошибка, учитывай это в ответе.",
-        );
-        imageBase64Png = clipboardImageBase64;
-        logInfo("llm.screenshot", "Clipboard image attached", {
-          base64Length: clipboardImageBase64.length,
-          handlingMode: settings.imageHandlingMode,
-        });
-
-        if (settings.imageHandlingMode === "ocr_text") {
-          const ocrText = await tryExtractOcrText(clipboardImageBase64);
-          if (ocrText) {
-            appendToQuestion(`Текст/код с изображения:\n${ocrText.slice(0, 2500)}`);
-            logInfo("llm.screenshot", "OCR text extracted from clipboard image", {
-              ocrChars: ocrText.length,
-            });
-          } else {
-            logWarn("llm.screenshot", "Clipboard image attached but OCR returned empty text");
-          }
-        }
-      }
-
       if (requestController.signal.aborted) return;
       // A cancelled crop must leave the previous answer and its feedback intact.
-      const responseId = beginHint(requestIntent);
+      const previous = useSessionStore.getState().lastLlmResponse;
+      const spokenPrompt = effectiveContextMessages.map((message) => message.text).join(" ");
+      const link = explicitReply ? followUp : eligibleReply && !visualSource &&
+        recentReference(previous, questionText || spokenPrompt, Date.now()) && previous
+        ? { question: previous.question ?? "", answer: previous.text }
+        : null;
+      const responseId = beginHint(requestIntent, questionText || undefined);
       if (screenshotBase64) noteSnipUsed();
       if (clipboardImageBase64) noteUploadUsed();
       if (questionText) {
@@ -3601,7 +3648,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           source: "user",
           text: questionText,
           isFinal: true,
-        });
+        }, false);
       }
       if (manualQuestionText && manualQuestionRef.current.trim() === manualQuestionText) {
         setManualQuestion("");
@@ -3616,7 +3663,6 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       if (clipboardImageBase64) {
         setPastedImageBase64((image) => image === clipboardImageBase64 ? null : image);
       }
-      flushContextBuffer();
 
       const proxyUiTimeoutMs = imageBase64Png ? 45_000 : 30_000;
       const proxyUiTimeoutMessage = `Сервис отвечает слишком долго (>${Math.round(proxyUiTimeoutMs / 1000)} сек). Проверьте сеть и повторите попытку.`;
@@ -3639,9 +3685,16 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               transport: "multipart",
               topic: settings.interviewContext,
               files: settings.contextFiles,
-              followUp,
+              question: questionText || spokenPrompt,
+              followUp: link,
             }),
             imageBase64Png,
+            answerMode,
+            onText: (delta) => {
+              if (!requestController.signal.aborted) {
+                useSessionStore.getState().appendLlmText(responseId, delta, performance.now() - startedAtMs);
+              }
+            },
             timeoutMs: proxyUiTimeoutMs,
             signal: requestController.signal,
           }),
@@ -3668,14 +3721,19 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         if (!sections.text) {
           throw new Error(t("Сервис вернул пустой ответ. Повторите вопрос."));
         }
+        // Only acknowledge submitted speech after success. Keep later phrases and revisions.
+        if (!questionText) {
+          acknowledgeMessages(effectiveContextMessages);
+          retryPhraseIds.current = null;
+        }
         completeHint({
           responseId,
-          sourceQuestion: questionText,
+          sourceQuestion: questionText || spokenPrompt,
           sections,
           hintId: response.hintId ?? null,
           taskType: response.taskType ?? null,
-          question: requestQuestion,
-          hadScreenshot: Boolean(imageBase64Png),
+          question: questionText || spokenPrompt,
+          hadScreenshot: Boolean(visualSource),
           intent: requestIntent,
         });
         const totalMs = performance.now() - startedAtMs;
@@ -3684,12 +3742,18 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           responseChars: sections.text.length,
         });
 
-        finishLlmResponse(totalMs, { id: responseId, text: sections.text });
+        finishLlmResponse(totalMs, {
+          id: responseId, text: sections.text, question: questionText || spokenPrompt,
+          answerMode, parentId: link ? previous?.id : undefined,
+        });
       } catch (err) {
         if (requestController.signal.aborted || useSessionStore.getState().lastLlmResponse?.id !== responseId) return;
         const message = err instanceof Error ? err.message : "Неизвестная ошибка сервиса";
         if (message === proxyUiTimeoutMessage) requestController.abort();
 
+        if (!questionText && !visualSource && effectiveContextMessages.length) {
+          retryPhraseIds.current = new Set(effectiveContextMessages.map((item) => item.id));
+        }
         // Restore a failed draft only if the user hasn't moved on to a new one.
         if (draftRevisionRef.current === draftRevision && !manualQuestionRef.current && !dictationActiveRef.current) {
           if (questionText) {
@@ -3744,7 +3808,10 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       beginHint,
       completeHint,
       finishLlmResponse,
-      flushContextBuffer,
+      acknowledgeMessages,
+      answerMode,
+      explicitReply,
+      eligibleReply,
       followUp,
       noteSnipUsed,
       noteUploadUsed,
@@ -3851,7 +3918,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       }
 
       const startedAtSnapshot = snapshot.startedAt;
-      const durationMs = Math.max(0, endedAt - startedAtSnapshot);
+      const durationMs = Math.max(0, endedAt - startedAtSnapshot - snapshot.pausedMs);
       const hasConversation = snapshot.messages.some(
         (message) =>
           message.source === "user" || message.source === "interviewer",
@@ -3889,7 +3956,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
       const liveSettings = useSettingsStore.getState();
       const trimmedContext = liveSettings.interviewContext.trim();
       const record: SessionRecord = {
-        id: crypto.randomUUID(),
+        id: snapshot.sessionId ?? crypto.randomUUID(),
         startedAt: startedAtSnapshot,
         endedAt,
         model: settings.selectedModel?.id ?? "proxy",
@@ -3907,13 +3974,20 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         metrics: metricsSnapshot,
         transcript: snapshot.messages.slice(-120),
         aiResponses: snapshot.llmResponses.filter((item) => item.text.trim()).slice(-30),
-        finalReport: undefined,
+        language: activeSttLanguage,
+        pendingQuestions: [
+          ...snapshot.contextBuffer.filter((m) => m.source === "interviewer").slice(-8).map((m) => m.text),
+          ...snapshot.messages.filter((message) => message.source === "user" &&
+            !snapshot.llmResponses.some((answer) => !answer.isStreaming && answer.question === message.text))
+            .slice(-4).map((message) => message.text),
+        ].filter(Boolean),
       };
 
+      if (liveSettings.finalReport) record.finalReport = localReport(record);
       addSessionToHistory(record);
       return true;
     },
-    [addSessionToHistory, settings.selectedModel?.id],
+    [activeSttLanguage, addSessionToHistory, settings.selectedModel?.id],
   );
 
   useEffect(() => {
@@ -3975,6 +4049,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     try {
       const endedAt = Date.now();
       persistSessionToHistory(endedAt);
+      clearDraft();
       setInterviewActive(false);
       endSession();
 
@@ -4036,6 +4111,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     }
   }, [
     closeOverlayWindow,
+    clearDraft,
     endSession,
     isEmbeddedMode,
     persistSessionToHistory,
@@ -4046,20 +4122,26 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
     stopSttSessionGracefully,
   ]);
 
+  const mounted = useRef(false);
   useEffect(() => {
+    mounted.current = true;
     return () => {
-      if (endingRef.current) {
-        return;
-      }
+      mounted.current = false;
+      if (endingRef.current) return;
       const endedAt = Date.now();
+      const activeId = useSessionStore.getState().sessionId;
       abortRef.current?.abort();
       abortRef.current = null;
-      const saved = persistSessionToHistoryRef.current(endedAt);
-      if (saved) {
-        useSessionStore.getState().endSession();
-      }
+      // A StrictMode simulated unmount must not end a recovered session.
+      queueMicrotask(() => {
+        if (mounted.current || !activeId || useSessionStore.getState().sessionId !== activeId) return;
+        if (persistSessionToHistoryRef.current(endedAt)) {
+          clearDraft();
+          useSessionStore.getState().endSession();
+        }
+      });
     };
-  }, []);
+  }, [clearDraft]);
 
   // Global hotkeys (work outside app focus via Tauri plugin)
   const handleGlobalAction = useCallback(
@@ -4621,12 +4703,12 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               <Bot className="h-3 w-3 text-white" />
             </span>
             <span className="text-xs font-semibold text-text-primary max-[490px]:sr-only">{t("Подсказка")}</span>
-            {lastRequestIntent && (
+            {(pinnedMode || lastRequestIntent) && (
               <span
                 className="min-w-0 truncate rounded-full border border-accent/20 bg-accent-muted px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.1em] text-text-primary max-[570px]:hidden"
-                title={lastRequestIntent.reason}
+                title={pinnedMode ? t(pinnedMode) : lastRequestIntent?.reason}
               >
-                {t(getIntentModeLabel(lastRequestIntent.mode))}
+                {pinnedMode ? t(pinnedMode) : lastRequestIntent && t(getIntentModeLabel(lastRequestIntent.mode))}
               </span>
             )}
             {lastLlmResponse.isStreaming ? (
@@ -4711,7 +4793,10 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
         </div>
       )}
 
-      {lastLlmError && (
+      {storageFailed && (
+          <p className="mx-4 mb-2 text-xs text-warning">{t("Не удалось сохранить черновик на устройстве.")}</p>
+        )}
+        {lastLlmError && (
         <div role="alert" className="mx-4 mb-3 max-h-24 shrink-0 overflow-auto rounded-xl border border-danger/40 bg-bg-card px-3 py-2">
           <p className="text-xs leading-relaxed text-text-primary [overflow-wrap:anywhere]">
             {t("Ошибка сервиса: {error}", { error: lastLlmError })}
@@ -4726,14 +4811,14 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
           {followUp && (
             <div className="flex items-center gap-1.5 rounded-lg bg-accent-muted pl-2 text-xs text-text-primary">
               <Reply className="h-3.5 w-3.5 shrink-0" />
-              <span className="shrink-0 font-medium">{t("К ответу")}</span>
+              <span className="shrink-0 font-medium">{inferredReply ? t("Связано автоматически") : t("К ответу")}</span>
               <span className="min-w-0 flex-1 truncate text-text-secondary">{followUp.answer}</span>
               <button
                 type="button"
                 aria-label={t("Убрать связь с ответом")}
                 disabled={isLlmLoading}
                 onClick={() => {
-                  setReplyTo(null);
+                  detachReply();
                   questionInputRef.current?.focus();
                 }}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-accent/15"
@@ -4757,7 +4842,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               onKeyDown={(event) => {
                 if (event.key === "Escape" && followUp && !isLlmLoading && !event.nativeEvent.isComposing) {
                   event.preventDefault();
-                  setReplyTo(null);
+                  detachReply();
                 }
                 if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !event.repeat) {
                   event.preventDefault();
@@ -4913,6 +4998,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
               flex-wrap is a safety net: the pair fits from the 400px minimum overlay
               width upward, and stacks instead of overflowing if it ever gets tighter. */}
           <div className={audioHintRecording ? "hidden" : "flex flex-wrap items-center gap-2"}>
+            <AnswerModeSelect value={answerMode} onChange={setAnswerMode} disabled={isLlmLoading} />
             <Button
               variant="primary"
               size="sm"
@@ -5087,7 +5173,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                   size="sm"
                   onClick={() => closeCropDialog(cropDialogImageBase64)}
                 >
-                  {t("Отправить весь экран")}
+                  {settings.imageHandlingMode === "send_image" ? t("Отправить весь экран") : t("Распознать весь экран")}
                 </Button>
                 <Button
                   variant="primary"
@@ -5098,7 +5184,7 @@ export function InterviewOverlay({ mode = "detached" }: InterviewOverlayProps) {
                   disabled={!cropRect}
                   icon={<Scissors className="h-4 w-4" />}
                 >
-                  {t("Отправить выделение")}
+                  {settings.imageHandlingMode === "send_image" ? t("Отправить выделение") : t("Распознать выделение")}
                 </Button>
               </div>
             </div>

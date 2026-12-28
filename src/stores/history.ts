@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { SessionRecord } from "@/lib/types";
+import type { FinalReport, SessionRecord } from "@/lib/types";
 import {
   DEFAULT_HISTORY_RETENTION_DAYS,
   normalizeHistoryRetentionDays,
@@ -25,6 +25,7 @@ function applyRetentionPolicy(sessions: SessionRecord[]): SessionRecord[] {
 interface HistoryState {
   sessions: SessionRecord[];
   addSession: (session: SessionRecord) => void;
+  updateReport: (id: string, report: FinalReport) => void;
   deleteSession: (id: string) => void;
   cleanup: () => void;
 }
@@ -35,7 +36,12 @@ export const useHistoryStore = create<HistoryState>()(
       sessions: [],
 
       addSession: (session) =>
-        set((s) => ({ sessions: applyRetentionPolicy([session, ...s.sessions]) })),
+        set((s) => ({ sessions: applyRetentionPolicy([session, ...s.sessions.filter((item) => item.id !== session.id)]) })),
+
+      updateReport: (id, report) =>
+        set((state) => ({
+          sessions: state.sessions.map((item) => item.id === id ? { ...item, finalReport: report } : item),
+        })),
 
       deleteSession: (id) =>
         set((s) => ({ sessions: s.sessions.filter((r) => r.id !== id) })),

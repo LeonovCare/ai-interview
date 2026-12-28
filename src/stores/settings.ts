@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { clearCheckpoint } from "@/lib/checkpoint";
 import { persist } from "zustand/middleware";
 import type {
   ApiKeyCheckState,
@@ -245,12 +246,15 @@ interface SettingsState extends AppSettings {
   setApiKeyCheck: (value: ApiKeyCheckState | null) => void;
   setInterviewContext: (value: string) => void;
   addContextFiles: (files: ContextFile[]) => void;
+  setContextRole: (id: string, role: NonNullable<ContextFile["role"]>) => void;
   removeContextFile: (id: string) => void;
   clearContextFiles: () => void;
   hydrateApiKey: (key: string) => void;
   setSelectedModel: (m: ModelInfo | null) => void;
   setSendSummary: (v: boolean) => void;
   setFinalReport: (v: boolean) => void;
+  setSmartFollowUps: (enabled: boolean) => void;
+  setRecoveryEnabled: (enabled: boolean) => void;
   setMaxResponseTokens: (v: number) => void;
   setImageHandlingMode: (m: ImageHandlingMode) => void;
   setProtectOverlay: (v: boolean) => void;
@@ -300,6 +304,8 @@ export const useSettingsStore = create<SettingsState>()(
       selectedModel: null,
       sendSummary: true,
       finalReport: true,
+      smartFollowUps: true,
+      recoveryEnabled: true,
       maxResponseTokens: 4096,
       imageHandlingMode: "ocr_text",
       protectOverlay: true,
@@ -349,6 +355,9 @@ export const useSettingsStore = create<SettingsState>()(
           const additions = files.filter((file) => !existingNames.has(file.name));
           return { contextFiles: [...state.contextFiles, ...additions] };
         }),
+      setContextRole: (id, role) => set((state) => ({
+        contextFiles: state.contextFiles.map((file) => file.id === id ? { ...file, role } : file),
+      })),
       removeContextFile: (id) =>
         set((state) => ({
           contextFiles: state.contextFiles.filter((file) => file.id !== id),
@@ -363,13 +372,20 @@ export const useSettingsStore = create<SettingsState>()(
             updates.sendSummary = false;
           } else if (normalizedModel?.remoteCaching === "not_supported") {
             updates.sendSummary = true;
-            updates.finalReport = false;
           }
           return updates;
         });
       },
       setSendSummary: (sendSummary) => set({ sendSummary }),
       setFinalReport: (finalReport) => set({ finalReport }),
+      setSmartFollowUps: (smartFollowUps) => set({ smartFollowUps }),
+      setRecoveryEnabled: (recoveryEnabled) => {
+        if (!recoveryEnabled) {
+          clearCheckpoint("interview");
+          clearCheckpoint("practice");
+        }
+        set({ recoveryEnabled });
+      },
       setMaxResponseTokens: (maxResponseTokens) => set({ maxResponseTokens }),
       setImageHandlingMode: (imageHandlingMode) => set({ imageHandlingMode }),
       setProtectOverlay: (protectOverlay) => set({ protectOverlay }),
@@ -416,6 +432,8 @@ export const useSettingsStore = create<SettingsState>()(
         selectedModel: state.selectedModel,
         sendSummary: state.sendSummary,
         finalReport: state.finalReport,
+        smartFollowUps: state.smartFollowUps,
+        recoveryEnabled: state.recoveryEnabled,
         maxResponseTokens: state.maxResponseTokens,
         imageHandlingMode: state.imageHandlingMode,
         protectOverlay: state.protectOverlay,
