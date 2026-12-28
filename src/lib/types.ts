@@ -10,6 +10,8 @@ export type LlmApiDialect = "gemini" | "openai" | "anthropic";
 export type CacheSupport = "supported" | "not_supported" | "unknown";
 export type MultimodalSupport = "supported" | "not_supported";
 export type CaptureProtection = "supported" | "limited" | "unknown";
+export type AnswerMode = "auto" | "algorithm" | "design" | "sql" | "review" | "debug";
+export type DocumentRole = "resume" | "vacancy" | "reference";
 export type ImageHandlingMode = "ocr_text" | "send_image";
 export type PrimaryLanguage =
   | "en-US"
@@ -87,6 +89,8 @@ export interface AppSettings {
   contextFiles: ContextFile[];
   selectedModel: ModelInfo | null;
   sendSummary: boolean;
+  smartFollowUps: boolean;
+  recoveryEnabled: boolean;
   finalReport: boolean;
   maxResponseTokens: number;
   imageHandlingMode: ImageHandlingMode;
@@ -124,6 +128,7 @@ export interface ContextFile {
   mimeType: string;
   content: string;
   addedAt: number;
+  role?: DocumentRole;
 }
 
 export interface ChatMessage {
@@ -139,6 +144,10 @@ export interface LlmResponse {
   timestamp: number;
   text: string;
   isStreaming: boolean;
+  /** Only the question itself. Never store OCR text, pixels or the assembled prompt. */
+  question?: string;
+  answerMode?: AnswerMode;
+  parentId?: string;
   firstTokenLatencyMs?: number;
   totalLatencyMs?: number;
 }
@@ -157,7 +166,18 @@ export interface SessionContextFile {
   size: number;
 }
 
+export interface PracticeTurn {
+  question: string;
+  answer: string;
+  feedback?: string;
+  example?: string;
+}
+
 export interface SessionRecord {
+  kind?: "interview" | "practice";
+  language?: PrimaryLanguage;
+  practiceTurns?: PracticeTurn[];
+  pendingQuestions?: string[];
   id: string;
   startedAt: number;
   endedAt: number;
@@ -176,9 +196,12 @@ export interface SessionRecord {
 }
 
 export interface FinalReport {
-  overallScore: number;
-  interviewerScore: number;
-  interviewerComment: string;
+  source?: "local" | "debrief" | "practice";
+  summary?: string;
+  missedQuestions?: string[];
+  overallScore?: number;
+  interviewerScore?: number;
+  interviewerComment?: string;
   strengths: string[];
   weaknesses: string[];
   improvements: string[];
@@ -194,6 +217,7 @@ export interface PermissionsState {
 
 export type AppView =
   | "dashboard"
+  | "practice"
   | "readiness"
   | "cabinet"
   | "support"

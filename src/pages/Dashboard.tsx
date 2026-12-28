@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import {
   Play,
   AlertTriangle,
@@ -24,6 +24,8 @@ import { InterviewContextCard } from "@/components/dashboard/InterviewContextCar
 import { useAppStore } from "@/stores/app";
 import { useHistoryStore } from "@/stores/history";
 import { useSessionStore } from "@/stores/session";
+import { clearCheckpoint, readCheckpoint } from "@/lib/checkpoint";
+import { readInterviewDraft, type InterviewDraft } from "@/lib/interviewRecovery";
 import { useSettingsStore } from "@/stores/settings";
 import { refreshCloudReadinessNow, refreshLocalReadinessNow } from "@/hooks/useReadinessMonitor";
 import type { SettingsFocusTarget, SettingsTab } from "@/lib/types";
@@ -96,6 +98,26 @@ export function Dashboard() {
   } = useAppStore();
   const { sessions } = useHistoryStore();
   const startSession = useSessionStore((s) => s.startSession);
+  const recoveryKey = useSettingsStore((s) => s.recoveryEnabled ? s.apiKey : "");
+  const [draft, setDraft] = useState<InterviewDraft | null>(null);
+  const [loadingDraft, setLoadingDraft] = useState(!!recoveryKey);
+  useEffect(() => {
+    let cancelled = false;
+    setDraft(null);
+    setLoadingDraft(!!recoveryKey);
+    // Expire a stale practice draft on startup without decrypting it.
+    void readCheckpoint("practice", "");
+    void readInterviewDraft(recoveryKey).then((saved) => {
+      if (cancelled) return;
+      if (saved && useHistoryStore.getState().sessions.some((s) => s.id === saved.id)) {
+        clearCheckpoint("interview");
+      } else {
+        setDraft(saved);
+      }
+      setLoadingDraft(false);
+    });
+    return () => { cancelled = true; };
+  }, [recoveryKey]);
   const primaryLanguage = useSettingsStore((s) => s.primaryLanguage);
   const primarySttVariant = useSettingsStore((s) => s.primarySttVariant);
   const secondarySttVariant = useSettingsStore((s) => s.secondarySttVariant);
@@ -120,7 +142,7 @@ export function Dashboard() {
   });
   const audioCheckRef = useRef<HTMLDivElement | null>(null);
 
-  const lastSession = sessions[0] ?? null;
+  const lastSession = sessions.find((session) => session.kind !== "practice") ?? null;
 
   const installBlocksInterview = CLIENT_STT_MODEL_INSTALL_ENABLED &&
     sttInstall.active &&
@@ -176,7 +198,7 @@ export function Dashboard() {
         return;
       }
 
-      startSession();
+      startSession({ mode: "live", resume: draft ?? undefined });
       setView("interview");
       setInterviewActive(true);
       logInfo("interview.start", "Interview session started successfully");
@@ -188,7 +210,7 @@ export function Dashboard() {
     } finally {
       setStarting(false);
     }
-  }, [allReady, installBlocksInterview, setInterviewActive, setView, startSession, t]);
+  }, [allReady, draft, installBlocksInterview, setInterviewActive, setView, startSession, t]);
 
   const missingItems = [
     readiness.apiKey !== "granted" ? t("лицензионный ключ") : null,
@@ -231,7 +253,7 @@ export function Dashboard() {
         return;
       }
 
-      startSession({ mode: "safe", safeModeReason });
+      startSession({ mode: "safe", safeModeReason, resume: draft ?? undefined });
       setView("interview");
       setInterviewActive(true);
       logWarn("interview.start", "Session started without audio capture", {
@@ -246,6 +268,7 @@ export function Dashboard() {
       setStarting(false);
     }
   }, [
+    draft,
     installBlocksInterview,
     safeModeAvailable,
     safeModeReason,
@@ -477,6 +500,29 @@ export function Dashboard() {
 
   return (
     <div className="mx-auto max-w-6xl px-5 py-8 sm:px-8">
+      {draft && (
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-accent/30 bg-accent-muted px-5 py-4">
+          <div className="min-w-48 flex-1">
+            <h2 className="text-sm font-semibold text-text-primary">{t("Интервью прервалось")}</h2>
+            <p className="mt-1 text-xs leading-5 text-text-secondary">
+              {t("Сохранены текст и подсказки. Вопросы повторно не отправятся.")}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {allReady && draft.mode === "live" && (
+              <Button size="sm" disabled={starting} onClick={handleStartInterview}>{t("Продолжить с аудио")}</Button>
+            )}
+            <Button size="sm" disabled={!safeModeAvailable || starting} onClick={handleStartSafeMode}
+              variant={allReady && draft.mode === "live" ? "secondary" : "primary"}>
+              {t("Продолжить без аудио")}
+            </Button>
+            <Button size="sm" variant="ghost" disabled={starting} onClick={() => {
+              clearCheckpoint("interview");
+              setDraft(null);
+            }}>{t("Удалить черновик")}</Button>
+          </div>
+        </div>
+      )}
       {shouldShowUpdateCard && (
         <div className="rise-in mb-8 flex flex-col gap-3 overflow-hidden rounded-2xl border border-accent/20 bg-accent/[0.06] px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-start gap-3">
@@ -546,11 +592,12 @@ export function Dashboard() {
               </span>
 
               <h2 className="mt-5 max-w-md font-display text-[2.1rem] font-bold leading-[1.05] tracking-[-0.03em] text-text-primary">
-                {allReady ? t("Можно начинать интервью") : t("Почти готово к интервью")}
+                {draft ? t("Незавершённое интервью") : allReady ? t("Можно начинать интервью") : t("Почти готово к интервью")}
               </h2>
               <p className="mt-3 max-w-md text-sm leading-6 text-text-secondary">
-                {allReady
-                  ? t("Лицензия, звук и распознавание подключены. Помощник откроется в отдельном окне поверх экрана.")
+                {draft ? t("Продолжите с сохранённого места или удалите черновик, чтобы начать новое интервью.")
+                  : allReady
+                  ? t("Лицензия, звук и распознавание подключены.")
                   : t("Подключите оставшиеся пункты — и запускайте помощника поверх экрана.")}
               </p>
 
@@ -571,23 +618,23 @@ export function Dashboard() {
                 ))}
               </div>
 
-              <div className="mt-7 flex flex-wrap items-center gap-2.5">
+              {!draft && <div className="mt-7 flex flex-wrap items-center gap-2.5">
                 <span className={`inline-flex rounded-2xl ${allReady && !starting ? "pulse-ring" : ""}`}>
                   <Button
                     size="lg"
                     onClick={handleStartInterview}
-                    disabled={!allReady || starting}
+                    disabled={!allReady || starting || loadingDraft}
                     icon={<Play className="h-5 w-5" />}
                   >
                     {starting ? t("Запуск...") : t("Начать интервью")}
                   </Button>
                 </span>
-                {!allReady && safeModeAvailable && (
+                {!allReady && safeModeAvailable && !loadingDraft && (
                   <Button size="lg" variant="secondary" onClick={handleStartSafeMode} disabled={starting}>
                     {t("Без аудио")}
                   </Button>
                 )}
-              </div>
+              </div>}
 
               <div className="mt-5 flex max-w-md items-center justify-between gap-4">
                 <div className="flex min-w-0 items-center gap-2.5">
@@ -640,7 +687,7 @@ export function Dashboard() {
                       <div className="text-sm font-semibold text-text-primary">{t("Запуск не удался")}</div>
                       <p className="mt-0.5 text-xs leading-5 text-text-secondary">{startError}</p>
                       <div className="mt-3 flex flex-wrap gap-2">
-                        <Button size="sm" onClick={handleStartInterview} icon={<Play className="h-3.5 w-3.5" />}>
+                        <Button size="sm" onClick={draft && (draft.mode === "safe" || !allReady) ? handleStartSafeMode : handleStartInterview} icon={<Play className="h-3.5 w-3.5" />}>
                           {t("Повторить")}
                         </Button>
                         <Button size="sm" variant="ghost" onClick={handleRunSystemCheck}>

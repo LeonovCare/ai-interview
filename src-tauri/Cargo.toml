@@ -1,6 +1,6 @@
 [package]
 name = "ai-interview"
-version = "0.1.25"
+version = "0.1.26"
 description = "AI Interview Desktop Assistant"
 authors = ["AI Interview Team"]
 license = "MIT"

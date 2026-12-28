@@ -1,4 +1,5 @@
-import type { LlmBaseUrlPreset, PrimaryLanguage } from "@/lib/types";
+import { readHintStream } from "@/lib/hintStream";
+import type { AnswerMode, LlmBaseUrlPreset, PrimaryLanguage } from "@/lib/types";
 import { logInfo, logWarn } from "@/lib/diagnostics";
 
 export interface ProxyLicenseStatus {
@@ -438,6 +439,62 @@ export async function validateLicenseKeyDetailed(
   }
 }
 
+export interface CoachRequest {
+  task: "NEXT" | "REVIEW" | "DEBRIEF";
+  context: string;
+  language: PrimaryLanguage;
+  turns: Array<{ question: string; answer: string }>;
+}
+
+export interface CoachReply {
+  question: string;
+  feedback: string;
+  example: string;
+  strengths: string[];
+  weaknesses: string[];
+  improvements: string[];
+}
+
+export async function requestCoach(
+  round: CoachRequest, licenseKey: string, customBaseUrl: string, signal: AbortSignal,
+): Promise<CoachReply> {
+  if (!licenseKey.trim()) throw new Error("License required");
+  const base = getProxyBaseUrl("custom", customBaseUrl.trim() || PROXY_BASE_URL);
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  const timeout = globalThis.setTimeout(abort, 45_000);
+  try {
+    const response = await fetch(joinBaseUrl(base, "/api/v1/coach"), {
+      method: "POST",
+      headers: { ...await getAuthHeaders(licenseKey.trim()), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        task: round.task, language: round.language, context: round.context,
+        // Never attach previously generated feedback, example answers or hidden documents.
+        turns: round.turns.map(({ question, answer }) => ({
+          question: question.slice(0, 1500).replace(/[\uD800-\uDBFF]$/u, ""),
+          answer: round.task === "DEBRIEF" ? "" : answer.slice(0, 3000).replace(/[\uD800-\uDBFF]$/u, ""),
+        })),
+      }),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw await readApiError(response);
+    const data = await response.json();
+    if (typeof data?.question !== "string" || typeof data?.feedback !== "string"
+      || typeof data?.example !== "string"
+      || ![data.strengths, data.weaknesses, data.improvements].every(
+        (items) => Array.isArray(items) && items.every((item) => typeof item === "string"))
+      || (round.task === "NEXT" ? !data.question.trim() : !data.improvements.length)) {
+      throw new Error("Incomplete coaching result");
+    }
+    return data as CoachReply;
+  } finally {
+    globalThis.clearTimeout(timeout);
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 export async function requestProxyHint(params: {
   licenseKey: string;
   baseUrlPreset: LlmBaseUrlPreset;
@@ -447,6 +504,8 @@ export async function requestProxyHint(params: {
   /** Pre-interview background: topic/stack plus text from the context files. */
   context?: string;
   imageBase64Png?: string;
+  onText?: (delta: string) => void;
+  answerMode?: AnswerMode;
   timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<ProxyHintResponse> {
@@ -507,7 +566,9 @@ export async function requestProxyHint(params: {
     }
   }
 
-  let response: Response;
+  const query = new URLSearchParams();
+  if (params.onText) query.set("stream", "true");
+  if (params.answerMode && params.answerMode !== "auto") query.set("mode", params.answerMode);
   try {
     logInfo("service.hint", "Sending assistant request", {
       baseUrl,
@@ -515,7 +576,8 @@ export async function requestProxyHint(params: {
       hasImage: Boolean(imageBase64Png),
       timeoutMs: effectiveTimeoutMs,
     });
-    response = await fetch(joinBaseUrl(baseUrl, "/api/v1/hint"), {
+    const endpoint = joinBaseUrl(baseUrl, "/api/v1/hint");
+    const response = await fetch(query.size ? endpoint + "?" + query : endpoint, {
       method: "POST",
       headers: {
         ...(await getAuthHeaders(trimmedKey)),
@@ -523,7 +585,15 @@ export async function requestProxyHint(params: {
       body: formData,
       signal: requestController.signal,
     });
+    if (!response.ok) throw await readApiError(response);
+    // Old servers ignore the query parameters and return a single JSON object.
+    // Keep the timeout and the external abort listener alive until the last byte.
+    if (params.onText && response.headers.get("content-type")?.includes("text/event-stream")) {
+      return await readHintStream(response, params.onText);
+    }
+    return (await response.json()) as ProxyHintResponse;
   } catch (error) {
+    if (error instanceof ProxyApiError) throw error;
     if (timeoutTriggered) {
       logWarn("service.hint", "Assistant request timed out", {
         timeoutMs: effectiveTimeoutMs,
@@ -543,20 +613,6 @@ export async function requestProxyHint(params: {
     signal?.removeEventListener("abort", forwardAbort);
   }
 
-  if (!response.ok) {
-    const apiError = await readApiError(response);
-    logWarn("service.hint", "Assistant request failed with HTTP status", {
-      status: response.status,
-      detail: apiError.message,
-      code: apiError.code,
-    });
-    throw apiError;
-  }
-
-  logInfo("service.hint", "Assistant request completed successfully", {
-    status: response.status,
-  });
-  return (await response.json()) as ProxyHintResponse;
 }
 
 export function buildLiveSttWebSocketUrl(params: {

@@ -1,9 +1,13 @@
 import { create } from "zustand";
+import type { InterviewDraft } from "@/lib/interviewRecovery";
 import type { ChatMessage, LlmResponse } from "@/lib/types";
 import { useUsageStore } from "@/stores/usage";
 
 interface SessionState {
   isActive: boolean;
+  sessionId: string | null;
+  pausedMs: number;
+  recovered: Pick<InterviewDraft, "draft" | "answerMode"> | null;
   mode: "live" | "safe";
   safeModeReason: string | null;
   startedAt: number | null;
@@ -22,17 +26,17 @@ interface SessionState {
   uploadsUsed: number;
   audioHintsUsed: number;
 
-  startSession: (options?: { mode?: "live" | "safe"; safeModeReason?: string | null }) => void;
+  startSession: (options?: { mode?: "live" | "safe"; safeModeReason?: string | null; resume?: InterviewDraft }) => void;
   setSafeMode: (reason: string) => void;
   setLiveMode: () => void;
   endSession: () => void;
   tick: () => void;
-  addMessage: (msg: ChatMessage) => void;
+  addMessage: (msg: ChatMessage, queue?: boolean) => void;
   updateMessage: (id: string, updates: Partial<ChatMessage>) => void;
   setLlmResponse: (resp: LlmResponse) => void;
-  appendLlmText: (text: string) => void;
-  finishLlmResponse: (totalLatencyMs: number, result?: Pick<LlmResponse, "id" | "text">) => void;
-  flushContextBuffer: () => void;
+  appendLlmText: (id: string, text: string, elapsedMs: number) => void;
+  finishLlmResponse: (totalLatencyMs: number, result?: Pick<LlmResponse, "id" | "text" | "question" | "answerMode" | "parentId">) => void;
+  acknowledgeMessages: (sent: ChatMessage[]) => void;
   setLlmLoading: (v: boolean) => void;
   trimMessages: (limitBytes: number) => void;
   noteSnipUsed: () => void;
@@ -48,6 +52,9 @@ function estimateMessageBytes(msg: ChatMessage): number {
 
 export const useSessionStore = create<SessionState>((set, get) => ({
   isActive: false,
+  sessionId: null,
+  pausedMs: 0,
+  recovered: null,
   mode: "live",
   safeModeReason: null,
   startedAt: null,
@@ -66,27 +73,31 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   audioHintsUsed: 0,
 
   startSession: (options) => {
-    // Локальный месячный учёт собесов (usage store) — единственная точка старта,
-    // сюда сходятся и дашборд, и self-heal оверлея. Сервер заменит это квотами.
-    useUsageStore.getState().noteInterviewStarted();
+    const saved = options?.resume;
+    const now = Date.now();
+    // Resuming never consumes a second interview or resets any per-session limits.
+    if (!saved) useUsageStore.getState().noteInterviewStarted();
     set({
       isActive: true,
-      mode: options?.mode ?? "live",
+      sessionId: saved?.id ?? crypto.randomUUID(),
+      recovered: saved ? { draft: saved.draft, answerMode: saved.answerMode } : null,
+      pausedMs: saved ? Math.max(0, now - saved.startedAt - saved.elapsedMs) : 0,
+      mode: options?.mode ?? saved?.mode ?? "live",
       safeModeReason: options?.safeModeReason ?? null,
-      startedAt: Date.now(),
-      elapsedMs: 0,
-      messages: [],
-      contextBuffer: [],
-      lastLlmResponse: null,
-      llmResponses: [],
-      llmRequestCount: 0,
-      llmLatencies: [],
-      interviewerChars: 0,
-      userChars: 0,
+      startedAt: saved?.startedAt ?? now,
+      elapsedMs: saved?.elapsedMs ?? 0,
+      messages: saved?.messages ?? [],
+      contextBuffer: saved?.contextBuffer ?? [],
+      lastLlmResponse: saved?.llmResponses.at(-1) ?? null,
+      llmResponses: saved?.llmResponses ?? [],
+      llmRequestCount: saved?.llmRequestCount ?? 0,
+      llmLatencies: saved?.llmLatencies ?? [],
+      interviewerChars: saved?.interviewerChars ?? 0,
+      userChars: saved?.userChars ?? 0,
       isLlmLoading: false,
-      snipsUsed: 0,
-      uploadsUsed: 0,
-      audioHintsUsed: 0,
+      snipsUsed: saved?.snipsUsed ?? 0,
+      uploadsUsed: saved?.uploadsUsed ?? 0,
+      audioHintsUsed: saved?.audioHintsUsed ?? 0,
     });
   },
 
@@ -105,6 +116,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   endSession: () =>
     set({
       isActive: false,
+      sessionId: null,
+      pausedMs: 0,
+      recovered: null,
       mode: "live",
       safeModeReason: null,
       startedAt: null,
@@ -124,14 +138,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }),
 
   tick: () => {
-    const { startedAt } = get();
-    if (startedAt) set({ elapsedMs: Date.now() - startedAt });
+    const { startedAt, pausedMs } = get();
+    if (startedAt) set({ elapsedMs: Math.max(0, Date.now() - startedAt - pausedMs) });
   },
 
-  addMessage: (msg) =>
+  addMessage: (msg, queue = true) =>
     set((s) => ({
       messages: [...s.messages, msg],
-      contextBuffer: [...s.contextBuffer, msg],
+      contextBuffer: queue && msg.source !== "ai_marker" ? [...s.contextBuffer, msg] : s.contextBuffer,
       interviewerChars:
         s.interviewerChars +
         (msg.source === "interviewer" ? msg.text.length : 0),
@@ -182,19 +196,18 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       llmRequestCount: s.llmRequestCount + 1,
     })),
 
-  appendLlmText: (text) =>
-    set((s) => ({
-      lastLlmResponse: s.lastLlmResponse
-        ? { ...s.lastLlmResponse, text: s.lastLlmResponse.text + text }
-        : null,
-      llmResponses: s.lastLlmResponse
-        ? s.llmResponses.map((response) =>
-            response.id === s.lastLlmResponse?.id
-              ? { ...response, text: response.text + text }
-              : response,
-          )
-        : s.llmResponses,
-    })),
+  appendLlmText: (id, text, elapsedMs) =>
+    set((s) => {
+      const current = s.lastLlmResponse;
+      if (!text || current?.id !== id || !current.isStreaming) return s;
+      return {
+        lastLlmResponse: {
+          ...current,
+          text: (current.text + text).slice(0, 12_000),
+          firstTokenLatencyMs: current.firstTokenLatencyMs ?? elapsedMs,
+        },
+      };
+    }),
 
   finishLlmResponse: (totalLatencyMs, result) =>
     set((s) => {
@@ -209,9 +222,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         };
       }
 
-      // HTTP and audio hints arrive as a single message.
+      // Previews stay out of history until the final response arrives.
       const finished = {
         ...current,
+        ...result,
         text: result?.text ?? current.text,
         firstTokenLatencyMs: current.firstTokenLatencyMs ?? totalLatencyMs,
         totalLatencyMs,
@@ -228,7 +242,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       };
     }),
 
-  flushContextBuffer: () => set({ contextBuffer: [] }),
+  acknowledgeMessages: (sent) => set((s) => {
+    // A partial may have been corrected in place while the request was pending.
+    const submitted = new Map(sent.map((message) => [message.id, message.text]));
+    return { contextBuffer: s.contextBuffer.filter((item) => submitted.get(item.id) !== item.text) };
+  }),
 
   setLlmLoading: (v) => set({ isLlmLoading: v }),
 

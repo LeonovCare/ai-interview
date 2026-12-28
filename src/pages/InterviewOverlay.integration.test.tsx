@@ -2,10 +2,11 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InterviewOverlay } from "@/pages/InterviewOverlay";
 import { useSessionStore } from "@/stores/session";
+import { useHistoryStore } from "@/stores/history";
 import { useSettingsStore } from "@/stores/settings";
 import { useLicenseStore } from "@/stores/license";
 import { requestProxyHint, submitAiFeedback } from "@/lib/proxy";
-import { probeAudioDevices } from "@/lib/tauri";
+import { ocrImage, probeAudioDevices } from "@/lib/tauri";
 
 const capture = vi.hoisted(() => ({ empty: false, quiet: false, count: 0 }));
 vi.mock("@/lib/imageCrop", () => ({ blobToBase64Png: async () => "iVBORw==" }));
@@ -34,7 +35,7 @@ vi.mock("@/lib/tauri", () => {
       };
     },
     captureScreenPngBase64: async () => "AA==",
-    ocrImage: async () => "example code",
+    ocrImage: vi.fn(async () => "example code"),
     probeAudioDevices: vi.fn(async () => ({})),
   };
 });
@@ -87,7 +88,7 @@ describe("interview hint lifecycle", () => {
     Element.prototype.scrollIntoView = vi.fn();
     useSettingsStore.setState({
       apiKey: "test", appLanguage: "ru", primaryLanguage: "ru-RU", audioHintWindowSeconds: 10,
-      interviewContext: "", contextFiles: [],
+      interviewContext: "", contextFiles: [], imageHandlingMode: "ocr_text", finalReport: true, smartFollowUps: true,
     });
     useLicenseStore.setState({ authStatus: "active" });
     session().startSession();
@@ -98,6 +99,28 @@ describe("interview hint lifecycle", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each([true, false])("honors automatic review = %s and excludes unsent input on close", async (enabled) => {
+    act(() => { useSettingsStore.setState({ finalReport: enabled }); });
+    const id = session().sessionId;
+    await ask("What is a heap?", "A complete binary tree");
+    act(() => {
+      session().addMessage({
+        id: "missed", timestamp: Date.now(), isFinal: true, source: "interviewer", text: "Why O(log n)?",
+      });
+    });
+    fireEvent.change(question(), { target: { value: "private unsent draft" } });
+    fireEvent.click(screen.getByTitle(/Завершить интервью/));
+    await waitFor(() => expect(useHistoryStore.getState().sessions[0]?.id).toBe(id));
+    const record = useHistoryStore.getState().sessions[0];
+    expect(JSON.stringify(record)).not.toContain("private unsent draft");
+    expect(record.pendingQuestions).toEqual(["Why O(log n)?"]);
+    if (enabled) {
+      expect(record.finalReport).toMatchObject({ source: "local", missedQuestions: ["Why O(log n)?"] });
+      expect(record.finalReport?.improvements[0]).toContain("Why O(log n)?");
+      expect(record.finalReport?.overallScore).toBeUndefined();
+    } else expect(record.finalReport).toBeUndefined();
   });
 
   it("keeps a pending voice answer separate from chunk errors, hotkeys and late replies", async () => {
@@ -262,6 +285,61 @@ describe("interview hint lifecycle", () => {
     expect(followUp.context).toContain("voice answer");
   });
 
+  it("links clear follow-ups, lets the user opt out, and respects the chosen format", async () => {
+    await ask("Что такое MVCC?", "Версии строк");
+    fireEvent.change(screen.getByRole("combobox", { name: "Формат подсказки" }), { target: { value: "sql" } });
+    const linked = await ask("А почему именно так?", "Контроль версий");
+    expect(linked.context).toContain("Версии строк");
+    expect(linked.answerMode).toBe("sql");
+    fireEvent.change(question(), { target: { value: "Почему?" } });
+    expect(screen.getByText("Связано автоматически")).toBeVisible();
+    fireEvent.click(action("Убрать связь с ответом"));
+    expect((await ask("Почему?", "Уточните тему")).context).toBe("");
+    expect((await ask("Расскажите о Kafka", "Брокер")).context).toBe("");
+  });
+
+  it("renders only correlated voice fragments and commits the actual final answer", async () => {
+    fireEvent.click(tailButton());
+    const socket = TestSocket.current;
+    const { requestId } = JSON.parse(socket.send.mock.calls.find(([s]) => s.includes('"hint.audio"'))![0]);
+    expect(requestId).toBeTruthy();
+    act(() => socket.emit({ type: "hint.delta", requestId, text: "first fragment" }));
+    expect(screen.getByRole("status")).toHaveTextContent("first fragment");
+    act(() => socket.emit({ type: "hint", requestId: "other", output: "late reply" }));
+    expect(session().isLlmLoading).toBe(true);
+    act(() => socket.emit({ type: "hint", requestId, output: "complete", question: "Voice prompt" }));
+    expect(session().lastLlmResponse).toMatchObject({ text: "complete", question: "Voice prompt", isStreaming: false });
+    expect(session().llmLatencies).toHaveLength(1);
+    expect(session().llmLatencies[0].firstToken).toBeLessThanOrEqual(session().llmLatencies[0].total);
+  });
+
+  it("uses only a voice hint ID for automatic follow-ups and respects the opt-out", () => {
+    const socket = TestSocket.current;
+    const send = () => {
+      fireEvent.click(tailButton());
+      const requests = socket.send.mock.calls.filter(([s]) => s.includes('"hint.audio"'));
+      return JSON.parse(requests.at(-1)![0]);
+    };
+    const first = send();
+    act(() => socket.emit({
+      type: "hint", requestId: first.requestId, hintId: "one", output: "prior answer", question: "caching",
+    }));
+    const previous = session().lastLlmResponse!.id;
+    const second = send();
+    expect(second).toMatchObject({ previousHintId: "one", context: "", enableFollowUps: true });
+    expect(JSON.stringify(second)).not.toContain("prior answer");
+    act(() => socket.emit({
+      type: "hint", requestId: second.requestId, hintId: "two", linked: true, output: "explanation", question: "Why?",
+    }));
+    expect(session().lastLlmResponse?.parentId).toBe(previous);
+    act(() => { useSettingsStore.setState({ smartFollowUps: false }); });
+    const third = send();
+    expect(third.enableFollowUps).toBe(false);
+    expect(third.previousHintId).toBeUndefined();
+    act(() => socket.emit({ type: "hint", requestId: third.requestId, output: "new topic" }));
+    expect(session().lastLlmResponse?.parentId).toBeUndefined();
+  });
+
   it("does not reattach the previous clipboard image or its OCR text", async () => {
     fireEvent.paste(question(), { clipboardData: { items: [
       { kind: "file", type: "image/png", getAsFile: () => new Blob(["image"]) },
@@ -372,7 +450,88 @@ describe("interview hint lifecycle", () => {
     expect(session().llmResponses).toHaveLength(0);
   });
 
+  it.each(["clipboard", "capture"])("sends only recognized text for %s by default", async (kind) => {
+    const proxy = await vi.importActual<typeof import("@/lib/proxy")>("@/lib/proxy");
+    const requests: FormData[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      requests.push(init.body as FormData);
+      return Response.json({ hintId: "test", taskType: "TEXT", question: "test", output: "stub reply" });
+    }));
+    vi.mocked(requestProxyHint).mockImplementationOnce((params) =>
+      proxy.requestProxyHint({ ...params, customBaseUrl: "https://example.test" }),
+    );
+    fireEvent.change(question(), { target: { value: "check this" } });
+    if (kind === "clipboard") {
+      fireEvent.paste(question(), { clipboardData: { items: [
+        { kind: "file", type: "image/png", getAsFile: () => new Blob(["test"]) },
+      ] } });
+      await screen.findByAltText("Изображение из буфера обмена");
+      fireEvent.keyDown(question(), { key: "Enter" });
+    } else {
+      fireEvent.keyDown(window, { key: "F9" });
+      fireEvent.click(await screen.findByRole("button", { name: "Распознать весь экран" }));
+    }
+    expect(await screen.findByText("stub reply")).toBeVisible();
+    expect(requests).toHaveLength(1);
+    expect(requests[0].get("question")).toContain("example code");
+    expect(requests[0].has("image")).toBe(false);
+  });
+
+  it("fails closed when the local OCR service is unavailable", async () => {
+    vi.mocked(ocrImage).mockRejectedValueOnce(new Error("unavailable"));
+    fireEvent.change(question(), { target: { value: "keep this draft" } });
+    fireEvent.keyDown(window, { key: "F9" });
+    fireEvent.click(await screen.findByRole("button", { name: "Распознать весь экран" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Изображение не отправлено");
+    expect(requestProxyHint).not.toHaveBeenCalled();
+    expect(session().snipsUsed).toBe(0);
+    expect(question()).toHaveValue("keep this draft");
+  });
+
+  function hear(id: string, text: string) {
+    act(() => session().addMessage({ id, timestamp: Date.now(), source: "interviewer", text, isFinal: true }));
+  }
+
+  it("retries the failed phrase without swallowing speech that arrived later", async () => {
+    hear("first", "What is a mutex?");
+    vi.mocked(requestProxyHint).mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({
+      hintId: "ok", taskType: "TEXT", question: "mutex", output: "success",
+    });
+    fireEvent.keyDown(window, { key: "F8" });
+    await screen.findByRole("alert");
+    hear("second", "What is a semaphore?");
+    fireEvent.keyDown(window, { key: "F8" });
+    expect(await screen.findByText("success")).toBeVisible();
+    const calls = vi.mocked(requestProxyHint).mock.calls;
+    expect(calls[0][0].question).toContain("mutex");
+    expect(calls[1][0].question).toEqual(calls[0][0].question);
+    expect(session().contextBuffer.map((phrase) => phrase.id)).toEqual(["second"]);
+  });
+
+  it("leaves new speech and revised partials queued during crop and OCR", async () => {
+    hear("first", "First question?");
+    hear("second", "Partial");
+    vi.mocked(requestProxyHint).mockResolvedValueOnce({
+      hintId: "ok", taskType: "TEXT", question: "first", output: "first reply",
+    });
+    fireEvent.keyDown(window, { key: "F9" });
+    const send = await screen.findByRole("button", { name: "Распознать весь экран" });
+    hear("third", "New question?");
+    act(() => session().updateMessage("second", { text: "Corrected question" }));
+    fireEvent.click(send);
+    await screen.findByText("first reply");
+    expect(session().contextBuffer.map((m) => m.text)).toEqual(["Corrected question", "New question?"]);
+    vi.mocked(requestProxyHint).mockResolvedValueOnce({
+      hintId: "2", taskType: "TEXT", question: "new", output: "second reply",
+    });
+    fireEvent.keyDown(window, { key: "F8" });
+    await screen.findByText("second reply");
+    expect(vi.mocked(requestProxyHint).mock.calls[1][0].question).toContain("New question?");
+    expect(session().contextBuffer).toEqual([]);
+  });
+
   it("restores an attached image with a failed question and includes it in the retry", async () => {
+    act(() => { useSettingsStore.setState({ imageHandlingMode: "send_image" }); });
     vi.mocked(requestProxyHint).mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce({
       hintId: "4", taskType: "TEXT", question: "debug", output: "retry answer",
     });

@@ -15,6 +15,7 @@ import {
 import { Card } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
+import { SessionReview } from "@/components/interview/SessionReview";
 import { useHistoryStore } from "@/stores/history";
 import { useSettingsStore } from "@/stores/settings";
 import { formatHistoryRetentionLabel } from "@/lib/historyRetention";
@@ -121,7 +122,7 @@ export function HistoryPage() {
           {/* Detail panel */}
           <div className="flex-1 overflow-y-auto">
             {selectedSession ? (
-              <SessionDetail session={selectedSession} onClose={() => setSelected(null)} />
+              <SessionDetail key={selectedSession.id} session={selectedSession} onClose={() => setSelected(null)} />
             ) : (
               <div className="h-full flex items-center justify-center">
                 <p className="text-sm text-text-muted">
@@ -240,7 +241,7 @@ function SessionCard({
           {session.finalReport && (
             <Badge variant="success">
               <Star className="w-3 h-3" />
-              {session.finalReport.overallScore}/5
+              {session.finalReport.overallScore != null ? session.finalReport.overallScore + "/5" : t("Разбор")}
             </Badge>
           )}
           <button
@@ -255,7 +256,7 @@ function SessionCard({
         </div>
       </div>
       <div className="flex items-center gap-3 mt-2 text-[10px] text-text-muted">
-        <span>{session.model}</span>
+        <span>{session.kind === "practice" ? t("Тренировка") : session.model}</span>
         <span>{t("{count} запросов", { count: session.metrics.llmRequestCount })}</span>
       </div>
     </div>
@@ -295,7 +296,7 @@ function SessionDetail({ session, onClose }: { session: SessionRecord; onClose: 
       <div className="flex items-center justify-between">
         <div>
           <h2 className="font-display text-xl font-bold tracking-[-0.02em] text-text-primary">
-            {t("Сессия интервью")}
+            {session.kind === "practice" ? t("Тренировка") : t("Сессия интервью")}
           </h2>
           <p className="text-xs text-text-muted">
             {date.toLocaleDateString("ru-RU", {
@@ -316,7 +317,11 @@ function SessionDetail({ session, onClose }: { session: SessionRecord; onClose: 
         </button>
       </div>
 
-      <Card title={t("Метрики")}>
+      {finalReport && !finalReport.source
+        ? <ReportCard report={finalReport} />
+        : <SessionReview session={session} />}
+
+      {session.kind !== "practice" && <Card title={t("Метрики")}>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
           <MetricItem
             icon={<Clock className="w-4 h-4" />}
@@ -349,7 +354,7 @@ function SessionDetail({ session, onClose }: { session: SessionRecord; onClose: 
             value={`${Math.round(metrics.interviewerSpeechRatio * 100)}%`}
           />
         </div>
-      </Card>
+      </Card>}
 
       {(session.interviewContext ||
         (session.contextFiles && session.contextFiles.length > 0)) && (
@@ -396,7 +401,7 @@ function SessionDetail({ session, onClose }: { session: SessionRecord; onClose: 
           <span>
             {t("Режим:")}{" "}
             <span className={session.mode === "safe" ? "text-warning" : "text-success"}>
-              {session.mode === "safe" ? t("Без аудио") : t("С распознаванием")}
+              {session.kind === "practice" ? t("Тренировка") : session.mode === "safe" ? t("Без аудио") : t("С распознаванием")}
             </span>
           </span>
         </div>
@@ -448,6 +453,7 @@ function SessionDetail({ session, onClose }: { session: SessionRecord; onClose: 
                         minute: "2-digit",
                       })}
                     </div>
+                    {response.question && <p className="mb-2 font-semibold text-text-primary">{response.question}</p>}
                     <div className="max-h-44 overflow-y-auto whitespace-pre-wrap">
                       {response.text || t("Пустой ответ")}
                     </div>
@@ -482,16 +488,6 @@ function SessionDetail({ session, onClose }: { session: SessionRecord; onClose: 
         </div>
       </Card>
 
-      {finalReport && <ReportCard report={finalReport} />}
-
-      {!finalReport && (
-        <div className="flex items-start gap-2.5 p-3 bg-bg-secondary border border-border rounded-lg">
-          <AlertCircle className="w-4 h-4 text-text-muted mt-0.5 shrink-0" />
-          <p className="text-xs text-text-muted">
-            {t("Для этой сессии финальный отчёт не был сгенерирован. Включите «Финальный отчёт» в настройках перед началом интервью.")}
-          </p>
-        </div>
-      )}
     </div>
   );
 }
@@ -507,25 +503,41 @@ function buildSessionMarkdown(session: SessionRecord): string {
     "",
     `Старт: ${started}`,
     `Длительность: ${formatDuration(session.metrics.durationMs)}`,
-    `Режим: ${session.mode === "safe" ? "Без аудио" : "С распознаванием"}`,
+    `Режим: ${session.kind === "practice" ? "Тренировка" : session.mode === "safe" ? "Без аудио" : "С распознаванием"}`,
     session.safeModeReason ? `Причина режима без аудио: ${session.safeModeReason}` : null,
     session.interviewContext ? `Тема: ${session.interviewContext}` : null,
     contextFilesLine,
     `Запросов: ${session.metrics.llmRequestCount}`,
     "",
-    "## Ответы помощника",
+    session.kind === "practice" ? "## Тренировка" : "## Ответы помощника",
     "",
   ].filter((line): line is string => line !== null);
 
   const responses = session.aiResponses ?? [];
-  if (responses.length === 0) {
+  if (session.practiceTurns) {
+    session.practiceTurns.forEach((turn, index) => {
+      lines.push("### " + (index + 1) + ". " + turn.question, "", turn.answer || "—",
+        "", turn.feedback || "", "", turn.example || "", "");
+    });
+  } else if (responses.length === 0) {
     lines.push("_Ответы не сохранены._", "");
   } else {
     responses.forEach((response, index) => {
-      lines.push(`### Ответ ${index + 1}`, "", response.text || "_Пустой ответ_", "");
+      lines.push(`### Ответ ${index + 1}`, "", response.question || "", "", response.text || "_Пустой ответ_", "");
     });
   }
 
+  if (session.finalReport) {
+    const report = session.finalReport;
+    lines.push("## Финальный отчёт", "", report.summary || report.interviewerComment || "", "");
+    for (const [label, items] of [
+      ["Что разобрали", report.strengths], ["Что повторить", report.weaknesses],
+      ["Открытые вопросы", report.missedQuestions], ["План подготовки", report.improvements],
+    ] as const) {
+      if (items?.length) lines.push("### " + label, ...items.map((value) => "- " + value), "");
+    }
+  }
+  if (session.kind === "practice") return lines.join("\n");
   lines.push("## Транскрипт", "");
   const transcript = session.transcript ?? [];
   if (transcript.length === 0) {

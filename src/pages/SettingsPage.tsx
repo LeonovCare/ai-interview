@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   Key,
+  ScanText,
   Brain,
   Mic,
   Volume2,
@@ -94,6 +95,8 @@ const TABS: { id: SettingsTab; label: string; icon: typeof Key }[] = [
   { id: "audio", label: "Аудио", icon: Volume2 },
   { id: "language", label: "Язык", icon: Languages },
   { id: "speech", label: "Распознавание", icon: Brain },
+  { id: "images", label: "Скриншоты", icon: ScanText },
+  { id: "privacy", label: "Интервью", icon: Eye },
 ];
 
 const STT_MANUAL_PROFILE_OVERRIDE_KEY = "ai-interview-stt-manual-profile-override-v1";
@@ -174,6 +177,7 @@ export function SettingsPage() {
       const el = tabBarRef.current?.querySelector<HTMLElement>(`[data-tab="${tab}"]`);
       if (el) {
         setTabIndicator({ left: el.offsetLeft, width: el.offsetWidth, ready: true });
+        el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       }
     };
     measure();
@@ -202,7 +206,7 @@ export function SettingsPage() {
         </p>
       </div>
 
-      <div ref={tabBarRef} className="relative mb-6 flex w-fit gap-1 rounded-2xl bg-bg-tertiary p-1 ring-1 ring-black/[0.05]">
+      <div ref={tabBarRef} className="relative mb-6 flex w-fit max-w-full gap-1 overflow-x-auto rounded-2xl bg-bg-tertiary p-1 ring-1 ring-black/[0.05]">
         <span
           className="pointer-events-none absolute top-1 bottom-1 rounded-xl bg-bg-card ring-[1.5px] ring-accent/35 shadow-[0_1px_2px_rgba(20,22,40,0.08),0_5px_16px_-6px_rgba(59,91,219,0.4)] transition-all duration-300 ease-[cubic-bezier(0.34,1.28,0.6,1)]"
           style={{
@@ -221,7 +225,7 @@ export function SettingsPage() {
                 setTab(id);
                 setSettingsTab(id);
               }}
-              className={`relative z-10 flex shrink-0 cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-colors duration-200 ${
+              className={`relative z-10 flex shrink-0 cursor-pointer items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold max-[1000px]:gap-1.5 max-[1000px]:px-2 transition-colors duration-200 ${
                 active ? "text-accent" : "text-text-muted hover:text-text-secondary"
               }`}
             >
@@ -247,6 +251,8 @@ export function SettingsPage() {
           />
         )}
         {tab === "speech" && <ServerSpeechSettings />}
+        {tab === "images" && <ImageSettings disabled={isInterviewActive} />}
+        {tab === "privacy" && <InterviewSettings disabled={isInterviewActive} />}
       </div>
     </div>
   );
@@ -3307,7 +3313,7 @@ function ImageSettings({ disabled }: { disabled: boolean }) {
             />
             <div>
               <div className="text-sm font-medium">{t("OCR - только текст")}</div>
-              <div className="text-xs text-text-muted">{t("Локальное извлечение текста перед отправкой.")}</div>
+              <div className="text-xs text-text-muted">{t("Текст распознаётся на устройстве. Файл со снимком или картинкой из буфера не отправляется.")}</div>
             </div>
           </label>
           <label className={`flex items-center gap-3 p-3 rounded-lg border border-border transition-colors ${aiLocked ? "cursor-not-allowed" : "hover:border-border-active cursor-pointer"}`}>
@@ -3321,12 +3327,34 @@ function ImageSettings({ disabled }: { disabled: boolean }) {
             />
             <div>
               <div className="text-sm font-medium">{t("Отправлять изображение")}</div>
-              <div className="text-xs text-text-muted">{t("Лучше для схем и кода, когда текста недостаточно.")}</div>
+              <div className="text-xs text-text-muted">{t("Отправляет выбранный снимок или изображение из буфера на сервер. Проверьте, нет ли на нём личных данных.")}</div>
             </div>
           </label>
         </div>
       </Card>
     </div>
+  );
+}
+
+function InterviewSettings({ disabled }: { disabled: boolean }) {
+  const t = useT();
+  const {
+    smartFollowUps, setSmartFollowUps, finalReport, setFinalReport, recoveryEnabled, setRecoveryEnabled,
+  } = useSettingsStore();
+  return (
+    <Card title={t("Интервью")}>
+      <div className="space-y-5">
+        <Toggle checked={smartFollowUps} onChange={setSmartFollowUps} disabled={disabled}
+          label={t("Связывать уточнения с прошлым ответом")}
+          description={t("Для коротких уточнений в течение трёх минут добавлять предыдущий вопрос и подсказку. Связь можно убрать перед отправкой.")} />
+        <Toggle checked={finalReport} onChange={setFinalReport} disabled={disabled}
+          label={t("Итоги интервью в истории")}
+          description={t("Собирать вопросы и темы для повторения на устройстве. Разбор с ИИ запускается отдельно.")} />
+        <Toggle checked={recoveryEnabled} onChange={setRecoveryEnabled} disabled={disabled}
+          label={t("Восстанавливать прерванные интервью и тренировки")}
+          description={t("Зашифрованный текст доступен на этом устройстве до 24 часов с той же лицензией. Отключение удалит оба черновика.")} />
+      </div>
+    </Card>
   );
 }
 

@@ -1,5 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import { AlertTriangle, ClipboardList, FileText, Loader2, Upload, X } from "lucide-react";
+import { documentRole } from "@/lib/interviewContext";
+import type { DocumentRole } from "@/lib/types";
 import { useSettingsStore } from "@/stores/settings";
 import { useT } from "@/lib/i18n";
 import {
@@ -29,6 +31,7 @@ export function InterviewContextCard({ disabled = false }: { disabled?: boolean 
   const setInterviewContext = useSettingsStore((s) => s.setInterviewContext);
   const contextFiles = useSettingsStore((s) => s.contextFiles);
   const addContextFiles = useSettingsStore((s) => s.addContextFiles);
+  const setContextRole = useSettingsStore((s) => s.setContextRole);
   const removeContextFile = useSettingsStore((s) => s.removeContextFile);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -256,9 +259,18 @@ export function InterviewContextCard({ disabled = false }: { disabled?: boolean 
                   <span className="max-w-[140px] truncate font-semibold text-text-primary">
                     {file.name}
                   </span>
-                  <span className="shrink-0 text-text-muted">
-                    {formatFileSize(file.size)}
-                  </span>
+                  <select
+                    aria-label={t("Назначение файла {name}", { name: file.name })}
+                    value={documentRole(file)}
+                    disabled={disabled}
+                    onClick={(event) => event.stopPropagation()}
+                    onChange={(event) => setContextRole(file.id, event.target.value as DocumentRole)}
+                    className="min-w-0 max-w-28 rounded-md border border-border bg-bg-card px-1 py-0.5 text-[11px] text-text-secondary"
+                  >
+                    <option value="resume">{t("Резюме")}</option>
+                    <option value="vacancy">{t("Вакансия")}</option>
+                    <option value="reference">{t("Материал")}</option>
+                  </select>
                   <button
                     type="button"
                     onClick={(event) => {
